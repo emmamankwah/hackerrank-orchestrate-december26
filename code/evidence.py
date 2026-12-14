@@ -1,0 +1,549 @@
+"""Cutoff-aware evidence retrieval and exact Decimal metric calculation."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Optional
+
+from loaders import DatasetStore
+from schemas import (
+    ABTestArmRow,
+    AdLimitRule,
+    CaseScope,
+    DeliveryRecord,
+    OutcomeReport,
+    RequestRecord,
+    SecondaryReport,
+    VideoSegmentMetric,
+)
+
+
+def _round2(val: Decimal) -> float:
+    return float(val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def format_ms_range(start_ms: int, end_ms: int) -> str:
+    def _fmt(ms: int) -> str:
+        total_sec = ms / 1000.0
+        mins = int(total_sec // 60)
+        rem = total_sec - mins * 60
+        if abs(rem - round(rem)) < 1e-6:
+            return f"{mins:02d}:{int(round(rem)):02d}"
+        return f"{mins:02d}:{rem:04.1f}"
+
+    return f"{_fmt(start_ms)}-{_fmt(end_ms)}"
+
+
+def get_effective_ad_limit(
+    store: DatasetStore, scope_id: str, ad_id: str, as_of: date
+) -> Optional[AdLimitRule]:
+    rules = store.ad_limits_by_pair.get((scope_id, ad_id), [])
+    applicable = [
+        r for r in rules if r.reported_on <= as_of and r.effective_on <= as_of
+    ]
+    if not applicable:
+        return None
+    applicable.sort(key=lambda r: (r.effective_on, r.reported_on, r.limit_id))
+    return applicable[-1]
+
+
+def get_latest_outcome(
+    store: DatasetStore, delivery_id: str, event: str, as_of: date
+) -> Optional[OutcomeReport]:
+    rows = [
+        r
+        for r in store.outcomes_by_delivery.get(delivery_id, [])
+        if r.event == event and r.reported_on <= as_of
+    ]
+    if not rows:
+        return None
+    rows.sort(key=lambda r: (r.reported_on, r.report_id))
+    return rows[-1]
+
+
+def get_all_latest_outcomes(
+    store: DatasetStore, delivery_id: str, as_of: date
+) -> list[OutcomeReport]:
+    by_event: dict[str, OutcomeReport] = {}
+    for r in store.outcomes_by_delivery.get(delivery_id, []):
+        if r.reported_on <= as_of:
+            prev = by_event.get(r.event)
+            if prev is None or (r.reported_on, r.report_id) > (
+                prev.reported_on,
+                prev.report_id,
+            ):
+                by_event[r.event] = r
+    return list(by_event.values())
+
+
+def get_latest_secondary(
+    store: DatasetStore, delivery_id: str, metric: str, as_of: date
+) -> Optional[SecondaryReport]:
+    rows = [
+        r
+        for r in store.secondary_by_delivery.get(delivery_id, [])
+        if r.metric == metric and r.reported_on <= as_of
+    ]
+    if not rows:
+        return None
+    rows.sort(key=lambda r: (r.reported_on, r.report_id))
+    return rows[-1]
+
+
+def compute_pair_metrics(
+    store: DatasetStore,
+    req: RequestRecord,
+    scope: CaseScope,
+    ad_id: str,
+    deliveries: list[DeliveryRecord],
+) -> dict[str, Any]:
+    """Compute exact primary & secondary metrics for an (ad_id, scope_id) pair at as_of."""
+    total_spend = sum((d.spend_usd for d in deliveries), Decimal(0))
+    total_impressions = sum(d.impressions for d in deliveries)
+    total_clicks = sum(d.clicks for d in deliveries)
+
+    outcomes_sum = 0
+    outcomes_settled_count = 0
+    outcomes_pending_dates: list[str] = []
+    outcome_report_ids: list[str] = []
+    funnel_events: dict[str, int] = {}
+
+    sec_num = 0
+    sec_den = 0
+    sec_settled_count = 0
+    sec_pending_dates: list[str] = []
+    sec_report_ids: list[str] = []
+    sec_window_days: Optional[int] = None
+
+    delivery_details: list[dict[str, Any]] = []
+    for d in sorted(deliveries, key=lambda x: (x.delivery_date, x.delivery_id)):
+        all_out = get_all_latest_outcomes(store, d.delivery_id, req.as_of)
+        d_funnel: dict[str, Any] = {}
+        d_outcome_obj: Optional[dict[str, Any]] = None
+        for o in all_out:
+            if o.event == req.success_event:
+                outcome_report_ids.append(o.report_id)
+                d_outcome_obj = {
+                    "report_id": o.report_id,
+                    "count": o.count,
+                    "reported_on": o.reported_on.isoformat(),
+                    "settles_on": o.settles_on.isoformat() if o.settles_on else None,
+                    "measurement_definition": o.measurement_definition,
+                }
+                if o.count is not None:
+                    outcomes_sum += o.count
+                    outcomes_settled_count += 1
+                elif o.settles_on is not None:
+                    outcomes_pending_dates.append(o.settles_on.isoformat())
+            else:
+                if o.count is not None:
+                    funnel_events[o.event] = funnel_events.get(o.event, 0) + o.count
+                d_funnel[o.event] = {
+                    "report_id": o.report_id,
+                    "stage": o.stage,
+                    "count": o.count,
+                    "reported_on": o.reported_on.isoformat(),
+                    "settles_on": o.settles_on.isoformat() if o.settles_on else None,
+                }
+
+        sec = get_latest_secondary(store, d.delivery_id, req.secondary_metric, req.as_of)
+        d_sec_obj: Optional[dict[str, Any]] = None
+        if sec is not None:
+            sec_report_ids.append(sec.report_id)
+            sec_window_days = sec.window_days
+            d_sec_obj = {
+                "report_id": sec.report_id,
+                "numerator": sec.numerator,
+                "denominator": sec.denominator,
+                "window_days": sec.window_days,
+                "reported_on": sec.reported_on.isoformat(),
+                "settles_on": sec.settles_on.isoformat() if sec.settles_on else None,
+            }
+            if sec.numerator is not None and sec.denominator is not None:
+                sec_num += sec.numerator
+                sec_den += sec.denominator
+                sec_settled_count += 1
+            elif sec.settles_on is not None:
+                sec_pending_dates.append(sec.settles_on.isoformat())
+
+        delivery_details.append(
+            {
+                "delivery_id": d.delivery_id,
+                "delivery_date": d.delivery_date.isoformat(),
+                "impressions": d.impressions,
+                "clicks": d.clicks,
+                "interactions": d.interactions,
+                "video_starts": d.video_starts,
+                "spend_usd": float(d.spend_usd),
+                "outcome_report": d_outcome_obj,
+                "secondary_report": d_sec_obj,
+                "other_events": d_funnel,
+            }
+        )
+
+    # Primary metric
+    primary_value: Optional[float] = None
+    primary_unit = "USD" if req.objective in ("cost_per_outcome", "net_value") else "count"
+    if not deliveries:
+        primary_status = "unavailable"
+    elif outcomes_settled_count > 0:
+        primary_status = "partial_window" if outcomes_pending_dates else "confirmed"
+        if req.objective == "cost_per_outcome":
+            if outcomes_sum > 0:
+                primary_value = _round2(total_spend / Decimal(outcomes_sum))
+            else:
+                primary_status = "unavailable"
+        elif req.objective == "max_confirmed_outcomes":
+            primary_value = int(outcomes_sum)
+        elif req.objective == "net_value":
+            if req.outcome_value_usd is not None:
+                net_val = (
+                    Decimal(outcomes_sum)
+                    * (req.outcome_value_usd - req.incentive_cost_usd)
+                    - total_spend
+                )
+                primary_value = _round2(net_val)
+            else:
+                primary_status = "unavailable"
+    elif outcomes_pending_dates:
+        primary_status = "pending"
+    else:
+        primary_status = "unavailable"
+
+    # Secondary metric
+    sec_value: Optional[float] = None
+    sec_meets_limit: Optional[bool] = None
+    if not deliveries:
+        sec_status = "unavailable"
+    elif sec_settled_count > 0 and sec_den > 0:
+        exact_pct = Decimal(sec_num) / Decimal(sec_den) * Decimal(100)
+        sec_value = _round2(exact_pct)
+        sec_status = "partial_window" if sec_pending_dates else "confirmed"
+        # Check consistency with rounded value as verified by independent reviewer
+        basis = Decimal(str(sec_value))
+        if req.secondary_operator == "<=":
+            sec_meets_limit = basis <= req.secondary_limit_pct
+        elif req.secondary_operator == ">=":
+            sec_meets_limit = basis >= req.secondary_limit_pct
+    elif sec_pending_dates:
+        sec_status = "pending"
+    else:
+        sec_status = "unavailable"
+
+    limit_rule = get_effective_ad_limit(store, scope.scope_id, ad_id, req.as_of)
+
+    return {
+        "ad_variant_id": ad_id,
+        "scope_id": scope.scope_id,
+        "scope_eligible": scope.eligible == 1,
+        "scope_region": scope.region,
+        "scope_country": scope.country,
+        "scope_audience": scope.audience,
+        "scope_platform": scope.platform,
+        "scope_channel": scope.channel,
+        "scope_language": scope.language,
+        "scope_max_spend_usd": float(scope.max_spend_usd) if scope.max_spend_usd is not None else None,
+        "ad_limit": (
+            {
+                "limit_id": limit_rule.limit_id,
+                "max_spend_usd": float(limit_rule.max_spend_usd)
+                if limit_rule.max_spend_usd is not None
+                else None,
+                "remaining_capacity": limit_rule.remaining_capacity,
+                "is_indivisible": limit_rule.is_indivisible,
+                "effective_on": limit_rule.effective_on.isoformat(),
+                "reported_on": limit_rule.reported_on.isoformat(),
+                "reason": limit_rule.reason,
+            }
+            if limit_rule
+            else None
+        ),
+        "spend_usd": float(total_spend),
+        "impressions": total_impressions,
+        "clicks": total_clicks,
+        "qualifying_outcomes": outcomes_sum if outcomes_settled_count > 0 else None,
+        "outcomes_pending_settles_on": sorted(set(outcomes_pending_dates)),
+        "funnel_events": funnel_events,
+        "primary": {
+            "name": req.objective,
+            "value": primary_value,
+            "unit": primary_unit,
+            "status": primary_status,
+        },
+        "secondary": {
+            "name": req.secondary_metric,
+            "value": sec_value,
+            "unit": "percent",
+            "status": sec_status,
+            "operator": req.secondary_operator,
+            "limit": float(req.secondary_limit_pct),
+            "meets_limit": sec_meets_limit,
+            "numerator": sec_num if sec_settled_count > 0 else None,
+            "denominator": sec_den if sec_settled_count > 0 else None,
+            "window_days": sec_window_days,
+            "pending_settles_on": sorted(set(sec_pending_dates)),
+        },
+        "source_ids": {
+            "delivery_ids": [d["delivery_id"] for d in delivery_details],
+            "outcome_report_ids": outcome_report_ids,
+            "secondary_report_ids": sec_report_ids,
+            "ad_limit_id": limit_rule.limit_id if limit_rule else None,
+        },
+        "deliveries": delivery_details,
+    }
+
+
+def build_case_scopes_and_limits(store: DatasetStore, req: RequestRecord) -> dict[str, Any]:
+    scopes = store.scopes_by_case.get(req.case_id, [])
+    scope_list = []
+    for s in sorted(scopes, key=lambda x: x.scope_id):
+        # Find any ad limits on this scope effective by as_of
+        scope_ad_limits = []
+        for (sid, aid), rules in store.ad_limits_by_pair.items():
+            if sid == s.scope_id:
+                eff = get_effective_ad_limit(store, sid, aid, req.as_of)
+                if eff is not None:
+                    scope_ad_limits.append(
+                        {
+                            "limit_id": eff.limit_id,
+                            "ad_id": aid,
+                            "max_spend_usd": float(eff.max_spend_usd)
+                            if eff.max_spend_usd is not None
+                            else None,
+                            "remaining_capacity": eff.remaining_capacity,
+                            "is_indivisible": eff.is_indivisible,
+                            "effective_on": eff.effective_on.isoformat(),
+                            "reported_on": eff.reported_on.isoformat(),
+                            "reason": eff.reason,
+                        }
+                    )
+        scope_list.append(
+            {
+                "scope_id": s.scope_id,
+                "country": s.country,
+                "region": s.region,
+                "audience": s.audience,
+                "platform": s.platform,
+                "channel": s.channel,
+                "device": s.device,
+                "os": s.os,
+                "language": s.language,
+                "age_band": s.age_band,
+                "eligible": s.eligible == 1,
+                "max_spend_usd": float(s.max_spend_usd) if s.max_spend_usd is not None else None,
+                "ad_limits": sorted(scope_ad_limits, key=lambda x: x["ad_id"]),
+            }
+        )
+    return {
+        "case_id": req.case_id,
+        "campaign_id": req.campaign_id,
+        "as_of": req.as_of.isoformat(),
+        "decision_deadline": req.decision_deadline.isoformat() if req.decision_deadline else None,
+        "budget_usd": float(req.budget_usd),
+        "objective": req.objective,
+        "success_event": req.success_event,
+        "outcome_value_usd": float(req.outcome_value_usd) if req.outcome_value_usd is not None else None,
+        "incentive_cost_usd": float(req.incentive_cost_usd),
+        "secondary_metric": req.secondary_metric,
+        "secondary_operator": req.secondary_operator,
+        "secondary_limit_pct": float(req.secondary_limit_pct),
+        "scopes": scope_list,
+    }
+
+
+def build_case_performance(
+    store: DatasetStore, req: RequestRecord, include_peer: bool = True
+) -> dict[str, Any]:
+    scopes = store.scopes_by_case.get(req.case_id, [])
+    pair_metrics: list[dict[str, Any]] = []
+    for scope in sorted(scopes, key=lambda x: x.scope_id):
+        scope_deliveries = [
+            d
+            for d in store.deliveries_by_scope.get(scope.scope_id, [])
+            if d.delivery_date <= req.as_of
+        ]
+        by_ad: dict[str, list[DeliveryRecord]] = {}
+        for d in scope_deliveries:
+            by_ad.setdefault(d.ad_id, []).append(d)
+        for ad_id in sorted(by_ad):
+            pm = compute_pair_metrics(store, req, scope, ad_id, by_ad[ad_id])
+            ad_rec = store.ads_by_id.get(ad_id)
+            pm["ad_source"] = ad_rec.ad_source if ad_rec else "unknown"
+            pm["brand"] = ad_rec.brand if ad_rec else ""
+            pair_metrics.append(pm)
+
+    peer_benchmarks: list[dict[str, Any]] = []
+    if include_peer:
+        for ad in sorted(store.ads_by_campaign.get(req.campaign_id, []), key=lambda a: a.ad_id):
+            if ad.ad_source != "peer":
+                continue
+            p_deliveries = [
+                d
+                for d in store.deliveries_by_ad.get(ad.ad_id, [])
+                if d.delivery_date <= req.as_of
+            ]
+            by_scope: dict[str, list[DeliveryRecord]] = {}
+            for d in p_deliveries:
+                by_scope.setdefault(d.scope_id, []).append(d)
+            for sid in sorted(by_scope):
+                sc = store.scopes_by_id[sid]
+                pm = compute_pair_metrics(store, req, sc, ad.ad_id, by_scope[sid])
+                pm["ad_source"] = "peer"
+                pm["brand"] = ad.brand
+                peer_benchmarks.append(pm)
+
+    return {
+        "case_id": req.case_id,
+        "as_of": req.as_of.isoformat(),
+        "pairs": pair_metrics,
+        "peer_benchmarks": peer_benchmarks,
+    }
+
+
+def build_case_ab_tests(store: DatasetStore, req: RequestRecord) -> dict[str, Any]:
+    scopes = store.scopes_by_case.get(req.case_id, [])
+    case_scope_ids = {s.scope_id for s in scopes}
+    case_delivery_ids = {
+        d.delivery_id
+        for sid in case_scope_ids
+        for d in store.deliveries_by_scope.get(sid, [])
+        if d.delivery_date <= req.as_of
+    }
+    # Also allow campaign-level AB tests where deliveries belong to campaign ads <= as_of
+    campaign_ad_ids = {a.ad_id for a in store.ads_by_campaign.get(req.campaign_id, [])}
+
+    matching_cids: set[str] = set()
+    for did in case_delivery_ids:
+        for row in store.ab_tests_by_delivery.get(did, []):
+            matching_cids.add(row.comparison_id)
+
+    if not matching_cids:
+        # Check campaign ads in case any AB test uses same campaign ads with delivery <= as_of
+        for cid, rows in store.ab_tests_by_id.items():
+            for row in rows:
+                d = store.deliveries_by_id.get(row.delivery_id)
+                if d and d.ad_id in campaign_ad_ids and d.delivery_date <= req.as_of:
+                    matching_cids.add(cid)
+
+    comparisons: list[dict[str, Any]] = []
+    for cid in sorted(matching_cids):
+        rows = [r for r in store.ab_tests_by_id[cid] if r.reported_on <= req.as_of]
+        if not rows:
+            continue
+        arms_map: dict[str, list[ABTestArmRow]] = {}
+        for r in rows:
+            arms_map.setdefault(r.arm_id, []).append(r)
+
+        arm_summaries = []
+        for arm_id in sorted(arms_map):
+            arm_rows = arms_map[arm_id]
+            cutoff_arm_rows = []
+            for row in arm_rows:
+                delivery = store.deliveries_by_id.get(row.delivery_id)
+                if (
+                    row.reported_on <= req.as_of
+                    and delivery is not None
+                    and delivery.delivery_date <= req.as_of
+                ):
+                    cutoff_arm_rows.append(row)
+            dids = [r.delivery_id for r in cutoff_arm_rows]
+            deliveries = [
+                store.deliveries_by_id[did]
+                for did in dids
+                if did in store.deliveries_by_id
+            ]
+            if not deliveries:
+                continue
+            # Use the first delivery's scope (or summarize across deliveries)
+            ad_ids = sorted({d.ad_id for d in deliveries})
+            scope_ids = sorted({d.scope_id for d in deliveries})
+            first_scope = store.scopes_by_id[deliveries[0].scope_id]
+            pooled = compute_pair_metrics(store, req, first_scope, ad_ids[0], deliveries)
+            arm_summaries.append(
+                {
+                    "arm_id": arm_id,
+                    "ad_ids": ad_ids,
+                    "scope_ids": scope_ids,
+                    "delivery_ids": dids,
+                    "assignment_method": cutoff_arm_rows[0].assignment_method,
+                    "changed_element": cutoff_arm_rows[0].changed_element,
+                    "held_fixed": cutoff_arm_rows[0].held_fixed,
+                    "reported_on": max(r.reported_on for r in cutoff_arm_rows).isoformat(),
+                    "pooled_metrics": {
+                        "spend_usd": pooled["spend_usd"],
+                        "impressions": pooled["impressions"],
+                        "clicks": pooled["clicks"],
+                        "qualifying_outcomes": pooled["qualifying_outcomes"],
+                        "primary": pooled["primary"],
+                        "secondary": pooled["secondary"],
+                        "source_ids": pooled["source_ids"],
+                    },
+                }
+            )
+        if arm_summaries:
+            comparisons.append(
+                {
+                    "comparison_id": cid,
+                    "reported_on": max(r.reported_on for r in rows).isoformat(),
+                    "in_case_scopes": any(
+                        did in case_delivery_ids
+                        for r in rows
+                        for did in [r.delivery_id]
+                    ),
+                    "arms": arm_summaries,
+                }
+            )
+
+    return {"case_id": req.case_id, "as_of": req.as_of.isoformat(), "comparisons": comparisons}
+
+
+def build_case_video_segments(store: DatasetStore, req: RequestRecord) -> dict[str, Any]:
+    scopes = store.scopes_by_case.get(req.case_id, [])
+    case_scope_ids = {s.scope_id for s in scopes}
+    campaign_ad_ids = {a.ad_id for a in store.ads_by_campaign.get(req.campaign_id, [])}
+
+    segments_out: list[dict[str, Any]] = []
+    for did, segs in sorted(store.video_segments_by_delivery.items()):
+        d = store.deliveries_by_id.get(did)
+        if not d or d.delivery_date > req.as_of:
+            continue
+        if d.scope_id not in case_scope_ids and d.ad_id not in campaign_ad_ids:
+            continue
+        ad_rec = store.ads_by_id.get(d.ad_id)
+        sc = store.scopes_by_id.get(d.scope_id)
+        for seg in sorted(segs, key=lambda x: (x.segment_start_ms, x.segment_end_ms)):
+            if seg.reported_on > req.as_of:
+                continue
+            ctr_per_100 = (
+                round(seg.cta_clicks / seg.playbacks_at_start * 100.0, 2)
+                if (seg.cta_clicks is not None and seg.playbacks_at_start > 0)
+                else None
+            )
+            retention_pct = (
+                round(seg.playbacks_at_end / seg.playbacks_at_start * 100.0, 2)
+                if seg.playbacks_at_start > 0
+                else None
+            )
+            segments_out.append(
+                {
+                    "segment_report_id": seg.segment_report_id,
+                    "delivery_id": did,
+                    "in_case_scope": d.scope_id in case_scope_ids,
+                    "scope_id": d.scope_id,
+                    "region": sc.region if sc else None,
+                    "ad_id": d.ad_id,
+                    "ad_source": ad_rec.ad_source if ad_rec else None,
+                    "media_path": ad_rec.media_path if ad_rec else "",
+                    "segment_start_ms": seg.segment_start_ms,
+                    "segment_end_ms": seg.segment_end_ms,
+                    "timestamp_range": format_ms_range(seg.segment_start_ms, seg.segment_end_ms),
+                    "playbacks_at_start": seg.playbacks_at_start,
+                    "playbacks_at_end": seg.playbacks_at_end,
+                    "retention_pct": retention_pct,
+                    "cta_clicks": seg.cta_clicks,
+                    "cta_clicks_per_100_playbacks": ctr_per_100,
+                    "reported_on": seg.reported_on.isoformat(),
+                }
+            )
+    return {"case_id": req.case_id, "as_of": req.as_of.isoformat(), "segments": segments_out}

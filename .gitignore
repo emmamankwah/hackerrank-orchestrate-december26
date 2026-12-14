@@ -1,0 +1,18 @@
+# Local run artifacts (per AGENTS.md submission rules)
+/log.txt
+/output.csv
+/code.zip
+/chat_transcript.zip
+/agent-trace.zip
+/agent-trace/
+/review_*.json
+/code/evaluation/traces/
+/submission-stage/
+/challenge-artifacts/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+code/.venv/
+.pytest_cache/
