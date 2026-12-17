@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,31 @@ MAX_OUTPUT_TOKENS = 6000
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "system.md"
 SYSTEM_PROMPT = PROMPT_PATH.read_text(encoding="utf-8")
+DOSSIER_EXECUTION_ADDENDUM = (
+    "\n\n**Dossier Mode**: All required evidence (brief, scopes, effective limits, "
+    "cutoff performance, A/B comparisons, video segments, and VLM creative inspections) "
+    "is provided inline below. Do NOT run shell commands, inspect files, or invoke "
+    "external tools—reason directly from the provided dossier and return the single JSON "
+    "object immediately."
+)
+TOOL_LOOP_EXECUTION_ADDENDUM = (
+    "\n\n**Tool-Calling Mode**: Use the provided tools to retrieve the brief, "
+    "scopes/limits, cutoff performance, A/B tests, video segments, inspect relevant "
+    "creatives, and call validate_allocation before returning the final JSON object."
+)
+_RETRIABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
+
+
+def _redact_env_secrets(text: str, extra_secrets: tuple[str | None, ...] = ()) -> str:
+    redacted = text
+    secrets: list[str] = [s for s in extra_secrets if s]
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"):
+        val = os.environ.get(var)
+        if val:
+            secrets.append(val)
+    for secret in secrets:
+        redacted = redacted.replace(secret, "[redacted]")
+    return redacted
 
 
 def _schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -327,35 +353,48 @@ def _parse_json_object(text: str) -> dict[str, Any]:
         candidate = candidate.rstrip().rstrip(chr(96)).strip()
     try:
         value = json.loads(candidate)
+        if isinstance(value, dict):
+            return value
     except json.JSONDecodeError:
-        value = None
-        start = candidate.find("{")
-        if start >= 0:
-            in_string = False
-            escaped = False
-            depth = 0
-            for index in range(start, len(candidate)):
-                char = candidate[index]
-                if in_string:
-                    if escaped:
-                        escaped = False
-                    elif char == "\\":
-                        escaped = True
-                    elif char == '"':
-                        in_string = False
-                    continue
-                if char == '"':
-                    in_string = True
-                elif char == "{":
-                    depth += 1
-                elif char == "}":
-                    depth -= 1
-                    if depth == 0:
-                        value = json.loads(candidate[start : index + 1])
-                        break
-    if not isinstance(value, dict):
-        raise ValueError("model did not return a JSON object")
-    return value
+        pass
+
+    pos = 0
+    while True:
+        start = candidate.find("{", pos)
+        if start < 0:
+            break
+        in_string = False
+        escaped = False
+        depth = 0
+        end_index = -1
+        for index in range(start, len(candidate)):
+            char = candidate[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    end_index = index
+                    break
+        if end_index >= 0:
+            try:
+                value = json.loads(candidate[start : end_index + 1])
+                if isinstance(value, dict):
+                    return value
+            except json.JSONDecodeError:
+                pass
+        pos = start + 1
+    raise ValueError("model did not return a JSON object")
 
 
 @dataclass
@@ -377,10 +416,12 @@ class CaseTools:
         store: DatasetStore,
         request: RequestRecord,
         include_images: bool = True,
+        vision_cache_path: Path | None = None,
     ):
         self.store = store
         self.request = request
         self.include_images = include_images
+        self.vision_cache_path = vision_cache_path
         self.brief_text: str = ""
         self.performance: dict[str, Any] | None = None
         self.comparisons: dict[str, Any] | None = None
@@ -452,53 +493,46 @@ class CaseTools:
         total = Decimal(0)
 
         for raw in allocations:
-            ad_id = str(raw.get("ad_variant_id") or "")
+            if not isinstance(raw, dict):
+                errors.append(f"allocation must be an object: {raw}")
+                continue
+            ad_id = str(raw.get("ad_variant_id") or "").strip()
+            raw_scope = raw.get("scope")
             scope_id = str(
                 raw.get("scope_id")
-                or (raw.get("scope") or {}).get("scope_id")
+                or (raw_scope.get("scope_id") if isinstance(raw_scope, dict) else "")
                 or ""
-            )
+            ).strip()
             amount = _decimal(raw.get("allocation_usd"))
             if not ad_id or not scope_id or amount is None:
                 errors.append(f"allocation missing ad, scope, or numeric amount: {raw}")
                 continue
             amount = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            row_invalid = False
             if amount <= 0:
                 errors.append(f"{ad_id}/{scope_id} allocation must be positive")
+                row_invalid = True
             ad = self.store.ads_by_id.get(ad_id)
             if ad is None:
                 errors.append(f"unknown ad {ad_id}")
+                row_invalid = True
             elif ad.campaign_id != req.campaign_id or ad.ad_source != "campaign":
                 errors.append(f"{ad_id} is not a client ad in {req.campaign_id}")
+                row_invalid = True
             scope = scope_ids.get(scope_id)
             if scope is None:
                 errors.append(f"{scope_id} does not belong to case {req.case_id}")
-                continue
-            if scope.eligible != 1:
+                row_invalid = True
+            elif scope.eligible != 1:
                 errors.append(f"{scope_id} is not eligible")
+                row_invalid = True
+            if row_invalid:
+                continue
 
             scope_totals[scope_id] = scope_totals.get(scope_id, Decimal(0)) + amount
             pair = (scope_id, ad_id)
             pair_totals[pair] = pair_totals.get(pair, Decimal(0)) + amount
             total += amount
-
-            if scope.max_spend_usd is not None and scope_totals[scope_id] > scope.max_spend_usd:
-                errors.append(
-                    f"{scope_id} allocated {scope_totals[scope_id]} over scope cap {scope.max_spend_usd}"
-                )
-            rule = get_effective_ad_limit(self.store, scope_id, ad_id, req.as_of)
-            if rule:
-                if rule.max_spend_usd is not None and pair_totals[pair] > rule.max_spend_usd:
-                    errors.append(
-                        f"{ad_id}/{scope_id} allocated {pair_totals[pair]} over ad cap {rule.max_spend_usd}"
-                    )
-                if rule.is_indivisible and rule.max_spend_usd is not None:
-                    if pair_totals[pair] not in (Decimal(0), rule.max_spend_usd):
-                        errors.append(
-                            f"{ad_id}/{scope_id} is indivisible and must be funded at {rule.max_spend_usd} or zero"
-                        )
-                if rule.remaining_capacity == 0:
-                    errors.append(f"{ad_id}/{scope_id} has no remaining capacity")
             normalized.append(
                 {
                     "ad_variant_id": ad_id,
@@ -507,6 +541,28 @@ class CaseTools:
                 }
             )
 
+        for scope_id, scope_total in scope_totals.items():
+            scope = scope_ids[scope_id]
+            if scope.max_spend_usd is not None and scope_total > scope.max_spend_usd:
+                errors.append(
+                    f"{scope_id} allocated {scope_total} over scope cap {scope.max_spend_usd}"
+                )
+
+        for (scope_id, ad_id), pair_total in pair_totals.items():
+            rule = get_effective_ad_limit(self.store, scope_id, ad_id, req.as_of)
+            if rule:
+                if rule.max_spend_usd is not None and pair_total > rule.max_spend_usd:
+                    errors.append(
+                        f"{ad_id}/{scope_id} allocated {pair_total} over ad cap {rule.max_spend_usd}"
+                    )
+                if rule.is_indivisible and rule.max_spend_usd is not None:
+                    if pair_total not in (Decimal(0), rule.max_spend_usd):
+                        errors.append(
+                            f"{ad_id}/{scope_id} is indivisible and must be funded at {rule.max_spend_usd} or zero"
+                        )
+                if rule.remaining_capacity is not None and rule.remaining_capacity <= 0:
+                    errors.append(f"{ad_id}/{scope_id} has no remaining capacity")
+
         if total > req.budget_usd:
             errors.append(f"allocations {total} exceed budget {req.budget_usd}")
 
@@ -514,19 +570,26 @@ class CaseTools:
         q_low = (req.question or "").lower()
         allows_combined_projected = (
             "combined projected" in q_low
-            or "account-wide" in q_low
-            or "fixed booking options" in q_low
+            or "account-wide combined" in q_low
+            or ("fixed booking options" in q_low and "projected" in q_low)
+            or ("worst-case" in q_low and "adjudicat" in q_low)
         )
-        if self.performance and not allows_combined_projected:
+        if not allows_combined_projected and pair_totals:
+            if self.performance is None:
+                self.performance = build_case_performance(self.store, req)
             by_pair = {
                 (p["scope_id"], p["ad_variant_id"]): p
-                for p in self.performance.get("pairs", [])
+                for p in (self.performance or {}).get("pairs", [])
             }
             for (scope_id, ad_id), amount in pair_totals.items():
                 if amount <= 0:
                     continue
                 pm = by_pair.get((scope_id, ad_id))
                 if pm is None:
+                    errors.append(
+                        f"{ad_id}/{scope_id} has no cutoff deliveries/secondary performance "
+                        f"to establish {req.secondary_metric} {req.secondary_operator} {req.secondary_limit_pct}%"
+                    )
                     continue
                 sec = pm.get("secondary") or {}
                 if sec.get("meets_limit") is not True:
@@ -583,7 +646,11 @@ class CaseTools:
         if name == "inspect_creative_media":
             ad_id = str(args.get("ad_id") or "")
             result = inspect_creative_media(
-                self.store, req, ad_id, include_images=self.include_images
+                self.store,
+                req,
+                ad_id,
+                include_images=self.include_images,
+                vision_cache_path=self.vision_cache_path,
             )
             if ad_id:
                 self.creative_inspections[ad_id] = result
@@ -636,12 +703,21 @@ class AnthropicMessagesClient:
         self.provider = urlparse(self.base_url).hostname or "anthropic-compatible"
         self.api_key = os.environ.get("ANTHROPIC_API_KEY")
         self.auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
-        self.returned_model: str | None = None
         if not self.api_key and not self.auth_token:
             raise RuntimeError(
                 "Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN to run the agent."
             )
-        self.http = httpx.Client(timeout=self.timeout_seconds)
+        self.http = httpx.Client(
+            timeout=self.timeout_seconds,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+        self._closed = False
+
+    def __enter__(self) -> AnthropicMessagesClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def create(
         self,
@@ -659,35 +735,66 @@ class AnthropicMessagesClient:
             headers["x-api-key"] = self.api_key
         else:
             headers["authorization"] = f"Bearer {self.auth_token}"
-        response = self.http.post(
-            self.endpoint,
-            headers=headers,
-            json={
-                "model": self.model,
-                "max_tokens": max_tokens,
-                "temperature": 0,
-                "system": system,
-                "tools": tools,
-                "messages": messages,
-            },
-        )
+        payload = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "system": system,
+            "tools": tools,
+            "messages": messages,
+        }
+        max_retries = 3
+        response: httpx.Response | None = None
+        last_exc: Exception | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = self.http.post(
+                    self.endpoint,
+                    headers=headers,
+                    json=payload,
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = RuntimeError(
+                    _redact_env_secrets(
+                        f"model transport error: {type(exc).__name__}: {exc}",
+                        (self.api_key, self.auth_token),
+                    )
+                )
+                if attempt < max_retries:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise last_exc from None
+
+            if response.status_code in _RETRIABLE_HTTP_STATUS and attempt < max_retries:
+                retry_after = response.headers.get("retry-after")
+                delay = float(2 ** attempt)
+                if retry_after:
+                    try:
+                        delay = min(30.0, max(0.5, float(retry_after)))
+                    except ValueError:
+                        pass
+                time.sleep(delay)
+                continue
+            break
+
+        if response is None:
+            raise last_exc or RuntimeError("model request failed without response")
         if response.is_error:
-            detail = response.text[:800]
-            for secret in (self.api_key, self.auth_token):
-                if secret:
-                    detail = detail.replace(secret, "[redacted]")
+            detail = _redact_env_secrets(
+                response.text[:800], (self.api_key, self.auth_token)
+            )
             raise RuntimeError(
                 f"model request failed with HTTP {response.status_code}: {detail}"
             )
         data = response.json()
         if not isinstance(data.get("content"), list):
             raise RuntimeError("model response omitted content blocks")
-        if data.get("model"):
-            self.returned_model = str(data["model"])
         return data
 
     def close(self) -> None:
-        self.http.close()
+        if not self._closed:
+            self._closed = True
+            self.http.close()
 
 
 def _detect_codex_model() -> str:
@@ -728,6 +835,13 @@ class CodexExecClient:
             json.dumps(PLAN_OUTPUT_JSON_SCHEMA, ensure_ascii=False),
             encoding="utf-8",
         )
+        self._closed = False
+
+    def __enter__(self) -> CodexExecClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def generate_plan_json(
         self,
@@ -767,15 +881,17 @@ class CodexExecClient:
                     input=full_prompt,
                     text=True,
                     encoding="utf-8",
+                    errors="replace",
                     capture_output=True,
                     timeout=self.timeout_seconds,
                 )
                 if proc.returncode == 0:
                     break
+                err_detail = _redact_env_secrets((proc.stderr or "")[:600])
                 last_exc = RuntimeError(
-                    f"codex exec failed with rc={proc.returncode}: {proc.stderr[:600]}"
+                    f"codex exec failed with rc={proc.returncode}: {err_detail}"
                 )
-            except subprocess.TimeoutExpired as exc:
+            except subprocess.TimeoutExpired:
                 last_exc = RuntimeError(f"codex exec timed out after {self.timeout_seconds}s")
             if retry < 2:
                 time.sleep(3 * (retry + 1))
@@ -803,16 +919,20 @@ class CodexExecClient:
                     final_text = str(item["text"])
             elif etype == "turn.completed":
                 raw_usage = event.get("usage") or {}
-                usage["input_tokens"] = int(raw_usage.get("input_tokens", 0))
-                usage["cached_input_tokens"] = int(raw_usage.get("cached_input_tokens", 0))
-                usage["output_tokens"] = int(raw_usage.get("output_tokens", 0))
+                usage["input_tokens"] += int(raw_usage.get("input_tokens") or 0)
+                usage["cached_input_tokens"] += int(raw_usage.get("cached_input_tokens") or 0)
+                usage["output_tokens"] += int(raw_usage.get("output_tokens") or 0)
 
         if not final_text:
-            raise RuntimeError(f"codex exec returned no final agent_message: {proc.stdout[:400]}")
+            raise RuntimeError(
+                f"codex exec returned no final agent_message: {_redact_env_secrets((proc.stdout or '')[:400])}"
+            )
         return final_text, usage
 
     def close(self) -> None:
-        shutil.rmtree(self._tmp_root, ignore_errors=True)
+        if not self._closed:
+            self._closed = True
+            shutil.rmtree(self._tmp_root, ignore_errors=True)
 
 
 @dataclass
@@ -832,12 +952,20 @@ class CampaignAgent:
         store: DatasetStore,
         client: AnthropicMessagesClient | CodexExecClient | None = None,
         system_prompt: str = SYSTEM_PROMPT,
+        vision_cache_path: Path | None = None,
     ):
         self.store = store
         self.client = client or AnthropicMessagesClient()
-        self.system_prompt = system_prompt
+        self.vision_cache_path = vision_cache_path
+        mode = getattr(self.client, "mode", "tool_loop")
+        addendum = (
+            DOSSIER_EXECUTION_ADDENDUM
+            if mode == "dossier"
+            else TOOL_LOOP_EXECUTION_ADDENDUM
+        )
+        self.system_prompt = system_prompt.rstrip() + addendum
         self.prompt_hash = hashlib.sha256(
-            (system_prompt + _json_text(TOOL_DEFINITIONS)).encode("utf-8")
+            (self.system_prompt + _json_text(TOOL_DEFINITIONS)).encode("utf-8")
         ).hexdigest()
         self.usage = RunUsage(self.client.provider, self.client.model)
         self._usage_lock = threading.Lock()
@@ -1037,6 +1165,16 @@ class CampaignAgent:
         for aid in re.findall(r"\bad_\d+\b", req.question or ""):
             if aid in self.store.ads_by_id:
                 ad_ids.add(aid)
+        if tools.video:
+            for seg in tools.video.get("segments", []):
+                aid = seg.get("ad_id")
+                if not aid:
+                    continue
+                aid_str = str(aid)
+                if seg.get("in_case_scope"):
+                    ad_ids.add(aid_str)
+                elif aid_str in ad_ids and seg.get("ad_source") == "campaign":
+                    ad_ids.add(aid_str)
         if needs_peer:
             for ad in self.store.ads_by_campaign.get(req.campaign_id, []):
                 if ad.ad_source == "peer":
@@ -1140,7 +1278,25 @@ class CampaignAgent:
             )
         elif all_segs and any(
             w in q_low
-            for w in ("video", "timestamp", "opening", "cut", "playback", "scene", "segment", "demo", "selector")
+            for w in (
+                "video",
+                "timestamp",
+                "opening",
+                "cut",
+                "playback",
+                "scene",
+                "segment",
+                "demo",
+                "selector",
+                "engagement",
+                "creative",
+                "test",
+                "hook",
+                "cta",
+                "watch",
+                "retention",
+                "still",
+            )
         ):
             # Include campaign-level video segments for ads relevant to this case, clearly marked in_case_scope=false
             relevant_ads = set(tools.creative_inspections)
@@ -1215,40 +1371,69 @@ class CampaignAgent:
         """Use exact deterministic cutoff metrics as the ground truth; keep valid model projections if needed."""
         canonical = self._metric_output(tools.performance)
         by_pair = {
-            (item["ad_variant_id"], item["scope"]["scope_id"]): item
+            (item["ad_variant_id"], item["scope"]["scope_id"])
             for item in canonical
         }
-        # If canonical has an unavailable primary on a net_value case or model supplied projected counts on a pair,
-        # keep canonical historical numbers intact (independent_review checks historical pairs against SQLite).
+        case_scopes = {s.scope_id for s in self.store.scopes_by_case.get(req.case_id, [])}
+        seen_projected: set[tuple[str, str]] = set()
         for m_item in model_metrics:
+            if not isinstance(m_item, dict):
+                continue
             ad_id = m_item.get("ad_variant_id")
-            scope_id = (m_item.get("scope") or {}).get("scope_id")
+            scope_obj = m_item.get("scope")
+            scope_id = scope_obj.get("scope_id") if isinstance(scope_obj, dict) else None
             if not ad_id or not scope_id:
                 continue
-            key = (ad_id, scope_id)
+            prim = m_item.get("primary")
+            if not isinstance(prim, dict) or prim.get("status") != "projected":
+                continue
+            ad_rec = self.store.ads_by_id.get(str(ad_id))
+            if (
+                scope_id not in case_scopes
+                or ad_rec is None
+                or ad_rec.campaign_id != req.campaign_id
+                or ad_rec.ad_source != "campaign"
+            ):
+                continue
+            key = (str(ad_id), str(scope_id))
+            if key in seen_projected:
+                continue
+            raw_sec = m_item.get("secondary")
+            if not isinstance(raw_sec, dict):
+                continue
+            sec = dict(raw_sec)
+            sec["name"] = req.secondary_metric
+            sec["operator"] = req.secondary_operator
+            sec["limit"] = float(req.secondary_limit_pct)
+            sec["unit"] = str(sec.get("unit") or "percent")
+            sec_val = _decimal(sec.get("value"))
+            if sec_val is not None:
+                if req.secondary_operator == "<=":
+                    sec["meets_limit"] = sec_val <= req.secondary_limit_pct
+                elif req.secondary_operator == ">=":
+                    sec["meets_limit"] = sec_val >= req.secondary_limit_pct
             if key not in by_pair:
-                # Only allow adding a pair if it belongs to this case's scopes and is a projected entry
-                case_scopes = {s.scope_id for s in self.store.scopes_by_case.get(req.case_id, [])}
-                if (
-                    scope_id in case_scopes
-                    and ad_id in self.store.ads_by_id
-                    and (m_item.get("primary") or {}).get("status") == "projected"
-                ):
-                    sec = dict(m_item.get("secondary") or {})
-                    sec["name"] = req.secondary_metric
-                    sec["operator"] = req.secondary_operator
-                    sec["limit"] = float(req.secondary_limit_pct)
-                    canonical.append(
-                        {
-                            "ad_variant_id": ad_id,
-                            "scope": {"scope_id": scope_id},
-                            "spend_usd": m_item.get("spend_usd"),
-                            "qualifying_outcomes": m_item.get("qualifying_outcomes"),
-                            "primary": m_item["primary"],
-                            "secondary": sec,
-                        }
-                    )
-                    by_pair[key] = canonical[-1]
+                if not (sec.get("value") is None and sec.get("status") in ("pending", "unavailable")):
+                    sec["status"] = "projected"
+            elif sec.get("status") not in (
+                "confirmed",
+                "pending",
+                "unavailable",
+                "partial_window",
+                "projected",
+            ):
+                sec["status"] = "projected"
+            canonical.append(
+                {
+                    "ad_variant_id": str(ad_id),
+                    "scope": {"scope_id": str(scope_id)},
+                    "spend_usd": m_item.get("spend_usd"),
+                    "qualifying_outcomes": m_item.get("qualifying_outcomes"),
+                    "primary": dict(prim),
+                    "secondary": sec,
+                }
+            )
+            seen_projected.add(key)
         return canonical
 
     def _auto_evidence_refs(
@@ -1418,8 +1603,26 @@ class CampaignAgent:
                 )
             return "; ".join(summaries)
 
+        standard_cmp_keys = {
+            "status",
+            "comparison_id",
+            "arms",
+            "varied",
+            "held_fixed",
+            "finding",
+            "decision_rule",
+            "estimated_cost_usd",
+            "available_for_test_usd",
+            "fits_budget",
+            "fits_deadline",
+        }
         for item in requested:
             status = item.get("status")
+            extras = {
+                k: v
+                for k, v in item.items()
+                if k not in standard_cmp_keys and v is not None
+            }
             if status == "analyzed":
                 cid = item.get("comparison_id")
                 source = by_id.get(cid)
@@ -1435,16 +1638,16 @@ class CampaignAgent:
                 if not held:
                     held = sorted({arm["held_fixed"] for arm in arms if arm.get("held_fixed")})
                 finding = str(item.get("finding") or "").strip() or _deterministic_summary(source)
-                result.append(
-                    {
-                        "status": "analyzed",
-                        "comparison_id": cid,
-                        "arms": valid_arm_ids,
-                        "varied": varied,
-                        "held_fixed": held,
-                        "finding": finding,
-                    }
-                )
+                entry = {
+                    "status": "analyzed",
+                    "comparison_id": cid,
+                    "arms": valid_arm_ids,
+                    "varied": varied,
+                    "held_fixed": held,
+                    "finding": finding,
+                    **extras,
+                }
+                result.append(entry)
             elif status == "proposed":
                 arms = [str(a).strip() for a in (item.get("arms") or []) if str(a).strip()]
                 decision_rule = str(item.get("decision_rule") or "").strip()
@@ -1452,30 +1655,37 @@ class CampaignAgent:
                     continue
                 varied = [str(v).strip() for v in (item.get("varied") or []) if str(v).strip()]
                 held = [str(v).strip() for v in (item.get("held_fixed") or []) if str(v).strip()]
-                entry: dict[str, Any] = {
+                entry = {
                     "status": "proposed",
                     "comparison_id": None,
                     "arms": arms,
                     "varied": varied,
                     "held_fixed": held,
                     "decision_rule": decision_rule,
+                    **extras,
                 }
                 estimate = _decimal(item.get("estimated_cost_usd"))
-                if estimate is not None:
-                    entry["estimated_cost_usd"] = _money(estimate)
-                    entry["available_for_test_usd"] = unallocated
-                    entry["fits_budget"] = estimate <= Decimal(str(unallocated))
+                if estimate is not None and estimate >= 0:
+                    rounded_estimate = estimate.quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    unalloc_dec = (_decimal(unallocated) or Decimal(0)).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    entry["estimated_cost_usd"] = float(rounded_estimate)
+                    entry["available_for_test_usd"] = float(unalloc_dec)
+                    entry["fits_budget"] = rounded_estimate <= unalloc_dec
                 if item.get("fits_deadline") is not None:
                     entry["fits_deadline"] = bool(item["fits_deadline"])
                 result.append(entry)
 
         # Ensure any completed in-case comparison with >=2 arms is never accidentally omitted
+        auto_inserted: list[dict[str, Any]] = []
         for cid, source in sorted(by_id.items()):
             if cid in seen_analyzed or len(source.get("arms", [])) < 2:
                 continue
             arms = source["arms"]
-            result.insert(
-                0,
+            auto_inserted.append(
                 {
                     "status": "analyzed",
                     "comparison_id": cid,
@@ -1483,9 +1693,9 @@ class CampaignAgent:
                     "varied": sorted({arm["changed_element"] for arm in arms if arm.get("changed_element")}),
                     "held_fixed": sorted({arm["held_fixed"] for arm in arms if arm.get("held_fixed")}),
                     "finding": _deterministic_summary(source),
-                },
+                }
             )
-        return result
+        return auto_inserted + result
 
     def _clean_creative_recs(
         self,
@@ -1498,13 +1708,17 @@ class CampaignAgent:
             proposed = str(item.get("proposed_change") or "").strip()
             if not element or not proposed:
                 continue
-            ad_id = item.get("ad_variant_id")
-            if ad_id is not None:
-                ad_id = str(ad_id).strip() or None
-            if ad_id is not None and ad_id not in self.store.ads_by_id:
-                ad_id = None
-            if ad_id is not None and ad_id not in retrieved:
-                ad_id = None
+            raw_ad_id = item.get("ad_variant_id")
+            if raw_ad_id is None:
+                ad_id: str | None = None
+            else:
+                ad_id_str = str(raw_ad_id).strip()
+                if not ad_id_str:
+                    ad_id = None
+                elif ad_id_str not in self.store.ads_by_id or ad_id_str not in retrieved:
+                    continue
+                else:
+                    ad_id = ad_id_str
             entry: dict[str, Any] = {
                 "ad_variant_id": ad_id,
                 "element": element,
@@ -1711,7 +1925,12 @@ class CampaignAgent:
 
     def run_case(self, req: RequestRecord) -> tuple[dict[str, Any], dict[str, Any]]:
         use_dossier = getattr(self.client, "mode", "tool_loop") == "dossier"
-        tools = CaseTools(self.store, req, include_images=not use_dossier)
+        tools = CaseTools(
+            self.store,
+            req,
+            include_images=not use_dossier,
+            vision_cache_path=self.vision_cache_path,
+        )
         trace_tool_calls: list[dict[str, Any]] = []
         retrieved: set[str] = {req.case_id}
         usage: dict[str, Any] = {
@@ -1758,6 +1977,7 @@ class CampaignAgent:
                         req, tools, raw_plan, retrieved
                     )
                 except Exception as exc:
+                    output_plan = None
                     validation = {
                         "passed": False,
                         "errors": [f"invalid final plan: {type(exc).__name__}: {exc}"],
@@ -1865,6 +2085,7 @@ class CampaignAgent:
             "trace_version": 1,
             "case_id": req.case_id,
             "as_of": req.as_of.isoformat(),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
             "model": {
                 "provider": self.client.provider,
                 "name": response_model,
@@ -1918,22 +2139,3 @@ class CampaignAgent:
             ],
         }
         return row, trace
-
-
-def tools_dispatch_refs(tools: CaseTools, retrieved: set[str]) -> list[str]:
-    """Return source IDs already retrieved by the case tools for citation completion."""
-    known = set(retrieved)
-    if tools.performance:
-        for pair in [
-            *tools.performance.get("pairs", []),
-            *tools.performance.get("peer_benchmarks", []),
-            *tools.performance.get("referenced_deliveries", []),
-        ]:
-            known.add(str(pair.get("ad_variant_id") or ""))
-            known.add(str(pair.get("scope_id") or ""))
-            for values in pair.get("source_ids", {}).values():
-                if isinstance(values, list):
-                    known.update(str(value) for value in values if value)
-                elif values:
-                    known.add(str(values))
-    return sorted(known - {""})

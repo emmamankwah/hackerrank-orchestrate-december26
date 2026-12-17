@@ -95,7 +95,7 @@ def best_candidates(performance: dict, objective: str, rates: dict[str, Decimal]
         if secondary.get("meets_limit") is not True:
             continue
         limit = pair.get("ad_limit") or {}
-        if limit.get("remaining_capacity") == 0:
+        if limit.get("remaining_capacity") is not None and limit.get("remaining_capacity") <= 0:
             continue
         if limit.get("max_spend_usd") is not None and Decimal(str(limit["max_spend_usd"])) <= 0:
             continue
@@ -115,14 +115,17 @@ def allocate(candidates: list[dict], budget: Decimal) -> list[dict]:
         if remaining <= 0:
             break
         scope_cap = pair.get("scope_max_spend_usd")
-        cap = Decimal(str(scope_cap)) if scope_cap is not None else budget
+        scope_cap_dec = Decimal(str(scope_cap)) if scope_cap is not None else budget
         limit = pair.get("ad_limit") or {}
-        if limit.get("max_spend_usd") is not None:
-            cap = min(cap, Decimal(str(limit["max_spend_usd"])))
+        ad_cap = limit.get("max_spend_usd")
+        ad_cap_dec = Decimal(str(ad_cap)) if ad_cap is not None else None
         indivisible = bool(limit.get("is_indivisible")) or any(
             token in str(limit.get("reason", "")).lower()
             for token in ("indivisible", "no partial")
         )
+        if indivisible and ad_cap_dec is not None and scope_cap_dec < ad_cap_dec:
+            continue
+        cap = min(scope_cap_dec, ad_cap_dec) if ad_cap_dec is not None else scope_cap_dec
         amount = money(cap if indivisible else min(cap, remaining))
         if amount <= 0:
             continue
@@ -149,23 +152,28 @@ def recompute_secondary(store: DatasetStore, req, ad_id: str, scope_id: str) -> 
         if delivery_date is not None and delivery_date > req.as_of:
             continue
         settled = None
-        has_pending = False
+        pending_rec = None
         for report in store.secondary_by_delivery.get(delivery.delivery_id, []):
             if report.metric != req.secondary_metric:
                 continue
             if report.reported_on is None or report.reported_on > req.as_of:
                 continue
+            key = (report.reported_on, report.report_id)
             if report.numerator is not None and report.denominator is not None:
-                if settled is None or report.reported_on >= settled[0]:
-                    settled = (report.reported_on, report.numerator, report.denominator)
+                if settled is None or key >= settled[0]:
+                    settled = (key, report.numerator, report.denominator)
             elif report.settles_on is not None and report.settles_on > req.as_of:
-                has_pending = True
+                if pending_rec is None or key >= pending_rec:
+                    pending_rec = key
+        if settled is not None and pending_rec is not None and settled[0] >= pending_rec:
+            pending_rec = None
         if settled is not None:
             numerator += settled[1]
             denominator += settled[2]
-        if has_pending:
+        if pending_rec is not None:
             pending = True
     value = None
+    ratio = None
     status = "unavailable"
     if denominator > 0:
         ratio = Decimal(numerator) / Decimal(denominator) * Decimal(100)
@@ -175,11 +183,11 @@ def recompute_secondary(store: DatasetStore, req, ad_id: str, scope_id: str) -> 
         status = "pending"
     limit = Decimal(str(req.secondary_limit_pct))
     meets = None
-    if value is not None:
+    if ratio is not None:
         if req.secondary_operator == "<=":
-            meets = Decimal(str(value)) <= limit
+            meets = ratio <= limit
         elif req.secondary_operator == ">=":
-            meets = Decimal(str(value)) >= limit
+            meets = ratio >= limit
     return {
         "name": req.secondary_metric,
         "value": value,
@@ -220,6 +228,8 @@ def main() -> None:
             )
         if req.objective == "net_value":
             for entry in decision_metrics:
+                if entry.get("qualifying_outcomes") is None:
+                    continue
                 ad = entry["ad_variant_id"]
                 rate = rates.get(ad)
                 if rate is None and req.outcome_value_usd is None:
@@ -228,13 +238,14 @@ def main() -> None:
                     Decimal(str(req.outcome_value_usd)) if req.outcome_value_usd is not None else rate
                 )
                 spend = Decimal(str(entry.get("spend_usd") or 0))
-                outcomes = Decimal(str(entry.get("qualifying_outcomes") or 0))
+                outcomes = Decimal(str(entry["qualifying_outcomes"]))
                 net = outcomes * (outcome_value - incentive) - spend
+                prev_status = (entry.get("primary") or {}).get("status")
                 entry["primary"] = {
                     "name": "net_value",
                     "value": float(money(net)),
                     "unit": "USD",
-                    "status": "confirmed",
+                    "status": prev_status if prev_status in ("confirmed", "partial_window") else "confirmed",
                 }
 
         retrieved = {req.case_id, req.campaign_id}
@@ -264,7 +275,9 @@ def main() -> None:
                 requested.append(
                     {"status": "analyzed", "comparison_id": comparison["comparison_id"]}
                 )
-            comparisons = agent._canonical_comparisons(requested, tools.comparisons)
+            comparisons = agent._canonical_comparisons(
+                requested, tools.comparisons, float(unallocated)
+            )
             for comparison in comparisons:
                 retrieved.add(comparison["comparison_id"])
 

@@ -8,6 +8,7 @@ import csv
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 from decimal import Decimal
@@ -45,31 +46,88 @@ def _json_cell(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def _safe_case_path(base_dir: Path, case_id: str) -> Path:
+    if (
+        not case_id
+        or case_id in (".", "..")
+        or "/" in case_id
+        or "\\" in case_id
+        or ".." in case_id
+        or Path(case_id).name != case_id
+    ):
+        raise ValueError(f"Unsafe case_id for path: {case_id!r}")
+    root = base_dir.resolve()
+    target = (root / f"{case_id}.json").resolve()
+    if target.parent != root:
+        raise ValueError(f"Case path escapes directory {root}: {case_id!r}")
+    return target
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
 def write_output(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(
-            fh, fieldnames=EXPECTED_HEADER, lineterminator="\n", extrasaction="raise"
-        )
-        writer.writeheader()
-        for row in rows:
-            serialized = dict(row)
-            for key in JSON_COLUMNS:
-                serialized[key] = _json_cell(serialized[key])
-            writer.writerow(serialized)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            writer = csv.DictWriter(
+                fh, fieldnames=EXPECTED_HEADER, lineterminator="\n", extrasaction="raise"
+            )
+            writer.writeheader()
+            for row in rows:
+                serialized = dict(row)
+                for key in JSON_COLUMNS:
+                    serialized[key] = _json_cell(serialized[key])
+                if isinstance(serialized.get("rationale"), str):
+                    serialized["rationale"] = (
+                        serialized["rationale"].replace("\r\n", "\n").replace("\r", "\n")
+                    )
+                writer.writerow(serialized)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    _write_text_atomic(
+        path,
         json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
     )
 
 
 def _rates(
-    model: str, input_rate: str | None, output_rate: str | None
+    provider: str, model: str, input_rate: str | None, output_rate: str | None
 ) -> tuple[Decimal | None, Decimal | None, str]:
     input_value = input_rate or os.environ.get("MODEL_INPUT_USD_PER_MILLION")
     output_value = output_rate or os.environ.get("MODEL_OUTPUT_USD_PER_MILLION")
@@ -79,10 +137,16 @@ def _rates(
 
     if model.lower().endswith("claude-opus-4-6") or model.lower() == "claude-opus-4-6":
         return OPUS_46_LIST_RATES[0], OPUS_46_LIST_RATES[1], PRICE_SOURCE
+    if provider == "codex-cli":
+        return (
+            None,
+            None,
+            "No public per-token list price is published for this signed-in Codex subscription model (configure --input-price-per-million / --output-price-per-million to estimate USD cost).",
+        )
     return (
         None,
         None,
-        "No public per-token list price is published for this signed-in Codex subscription model (configure --input-price-per-million / --output-price-per-million to estimate USD cost).",
+        "No public per-token list price is configured for this model (configure --input-price-per-million / --output-price-per-million to estimate USD cost).",
     )
 
 
@@ -119,6 +183,7 @@ def usage_markdown(
     input_rate: Decimal | None,
     output_rate: Decimal | None,
     rate_source: str,
+    planning_breakdown: list[dict[str, Any]] | None = None,
 ) -> str:
     v_calls = vision_usage["calls"] if vision_usage else 0
     v_in = vision_usage["input_tokens"] if vision_usage else 0
@@ -146,10 +211,38 @@ def usage_markdown(
             f"Input: USD {input_rate}/million tokens; "
             f"output: USD {output_rate}/million tokens"
         )
-    else:
+    elif provider == "codex-cli":
         cost_text = "USD 0.000000 incremental API fee (covered by signed-in Codex subscription; no public per-token list price configured)"
         avg_cost_text = "USD 0.000000 incremental API fee (see rate source)"
         rates = "No per-token USD rate configured."
+    else:
+        cost_text = "Unavailable (no per-token USD rate configured; pass --input-price-per-million / --output-price-per-million)"
+        avg_cost_text = "Unavailable (see rate source)"
+        rates = "No per-token USD rate configured."
+
+    all_providers: list[str] = []
+    all_models: list[str] = []
+    if vision_usage:
+        all_providers.append(str(vision_usage["provider"]))
+        all_models.append(str(vision_usage["model"]))
+    breakdown_rows = planning_breakdown or [
+        {
+            "provider": provider,
+            "model": model,
+            "requests": request_count,
+            "calls": planning_calls,
+            "input_tokens": planning_in,
+            "cached_input_tokens": planning_cached,
+            "output_tokens": planning_out,
+        }
+    ]
+    for item in breakdown_rows:
+        all_providers.append(str(item["provider"]))
+        all_models.append(str(item["model"]))
+    distinct_providers = list(dict.fromkeys(all_providers))
+    distinct_models = list(dict.fromkeys(all_models))
+    summary_provider = ", ".join(distinct_providers) if distinct_providers else provider
+    summary_model = ", ".join(distinct_models) if distinct_models else model
 
     lines = [
         "# Full-run token usage and cost",
@@ -160,8 +253,8 @@ def usage_markdown(
         "## Overall Totals",
         "",
         f"- Requests: {request_count}",
-        f"- Provider: {provider}",
-        f"- Model: {model}",
+        f"- Provider: {summary_provider}",
+        f"- Model: {summary_model}",
         f"- Total model calls: {total_calls}",
         f"- Total input tokens: {total_in:,} (cached input tokens: {total_cached:,})",
         f"- Total output tokens: {total_out:,}",
@@ -181,15 +274,21 @@ def usage_markdown(
     ]
     if vision_usage:
         lines.append(
-            f"| Multimodal creative VLM inspection (88 unique local assets) | {vision_usage['provider']} | "
+            f"| Multimodal creative VLM inspection ({v_calls} unique local assets) | {vision_usage['provider']} | "
             f"{vision_usage['model']} | {v_calls:,} | {v_in:,} | {v_cached:,} | {v_out:,} | {v_in + v_out:,} |"
         )
+    for item in breakdown_rows:
+        item_in = int(item["input_tokens"])
+        item_cached = int(item["cached_input_tokens"])
+        item_out = int(item["output_tokens"])
+        item_calls = int(item["calls"])
+        item_reqs = int(item["requests"])
+        lines.append(
+            f"| Per-case campaign planning ({item_reqs} requests) | {item['provider']} | {item['model']} | "
+            f"{item_calls:,} | {item_in:,} | {item_cached:,} | {item_out:,} | {item_in + item_out:,} |"
+        )
     lines.append(
-        f"| Per-case campaign planning ({request_count} requests) | {provider} | {model} | "
-        f"{planning_calls:,} | {planning_in:,} | {planning_cached:,} | {planning_out:,} | {planning_in + planning_out:,} |"
-    )
-    lines.append(
-        f"| **Total** | **{provider}** | **{model}** | **{total_calls:,}** | **{total_in:,}** | "
+        f"| **Total** | **{summary_provider}** | **{summary_model}** | **{total_calls:,}** | **{total_in:,}** | "
         f"**{total_cached:,}** | **{total_out:,}** | **{total_tokens:,}** |"
     )
     lines.extend(
@@ -295,30 +394,88 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError(f"No requests found in {requests_path}")
 
     client = _select_client(args)
-    if isinstance(client, CodexExecClient) and not args.vision_cache.is_file():
-        print("Building multimodal VLM creative inspection cache...", flush=True)
+    vision_cache_path = args.vision_cache.resolve()
+    if isinstance(client, CodexExecClient):
+        print("Ensuring multimodal VLM creative inspection cache...", flush=True)
         build_vision_cache(
             dataset_dir=dataset_dir,
-            cache_path=args.vision_cache.resolve(),
+            cache_path=vision_cache_path,
             workers=max(1, args.workers),
             model=args.model,
         )
 
-    agent = CampaignAgent(store, client=client)
+    agent = CampaignAgent(store, client=client, vision_cache_path=vision_cache_path)
     rows_by_case: dict[str, dict[str, Any]] = {}
     traces_by_case: dict[str, dict[str, Any]] = {}
     pending_requests = []
 
+    def _valid_checkpoint(req: Any, loaded_row: Any, loaded_trace: Any) -> bool:
+        if not isinstance(loaded_row, dict) or not isinstance(loaded_trace, dict):
+            return False
+        if not all(key in loaded_row for key in EXPECTED_HEADER):
+            return False
+        if loaded_row.get("case_id") != req.case_id:
+            return False
+        if loaded_trace.get("case_id") != req.case_id:
+            return False
+        if loaded_trace.get("as_of") != req.as_of.isoformat():
+            return False
+        model_info = loaded_trace.get("model")
+        if not isinstance(model_info, dict):
+            return False
+        if model_info.get("provider") != client.provider:
+            return False
+        if model_info.get("name") != client.model:
+            return False
+        if model_info.get("prompt_hash") != agent.prompt_hash:
+            return False
+        usage_info = model_info.get("usage")
+        if not isinstance(usage_info, dict):
+            return False
+        calls = usage_info.get("calls")
+        in_tok = usage_info.get("input_tokens")
+        out_tok = usage_info.get("output_tokens")
+        cached_tok = usage_info.get("cached_input_tokens", 0)
+        if (
+            isinstance(calls, bool)
+            or not isinstance(calls, int)
+            or calls < 1
+            or isinstance(in_tok, bool)
+            or not isinstance(in_tok, int)
+            or in_tok < 0
+            or isinstance(out_tok, bool)
+            or not isinstance(out_tok, int)
+            or out_tok < 0
+            or isinstance(cached_tok, bool)
+            or not isinstance(cached_tok, int)
+            or cached_tok < 0
+        ):
+            return False
+        validation_info = loaded_trace.get("allocation_validation")
+        if isinstance(validation_info, dict) and validation_info.get("fallback"):
+            return False
+        return True
+
     if args.resume:
         for req in requests:
-            row_file = checkpoint_dir / f"{req.case_id}.json"
-            trace_file = trace_dir / f"{req.case_id}.json"
+            row_file = _safe_case_path(checkpoint_dir, req.case_id)
+            trace_file = _safe_case_path(trace_dir, req.case_id)
             if row_file.is_file() and trace_file.is_file():
                 try:
-                    rows_by_case[req.case_id] = json.loads(row_file.read_text(encoding="utf-8"))
-                    traces_by_case[req.case_id] = json.loads(trace_file.read_text(encoding="utf-8"))
-                    continue
-                except json.JSONDecodeError:
+                    loaded_row = json.loads(row_file.read_text(encoding="utf-8"))
+                    loaded_trace = json.loads(trace_file.read_text(encoding="utf-8"))
+                    if _valid_checkpoint(req, loaded_row, loaded_trace):
+                        rows_by_case[req.case_id] = loaded_row
+                        traces_by_case[req.case_id] = loaded_trace
+                        continue
+                except (
+                    OSError,
+                    UnicodeDecodeError,
+                    json.JSONDecodeError,
+                    TypeError,
+                    ValueError,
+                    KeyError,
+                ):
                     pass
             pending_requests.append(req)
         print(
@@ -335,26 +492,38 @@ def run(args: argparse.Namespace) -> int:
     errors: list[tuple[str, str]] = []
 
     def _run_one(req: Any) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        trace_file = _safe_case_path(trace_dir, req.case_id)
+        row_file = _safe_case_path(checkpoint_dir, req.case_id)
         row, trace = agent.run_case(req)
-        write_json(trace_dir / f"{req.case_id}.json", trace)
-        write_json(checkpoint_dir / f"{req.case_id}.json", row)
+        write_json(trace_file, trace)
+        write_json(row_file, row)
         return req.case_id, row, trace
 
     try:
         workers = max(1, args.workers if isinstance(client, CodexExecClient) else min(args.workers, 4))
         if workers == 1:
             for req in pending_requests:
-                cid, row, trace = _run_one(req)
-                rows_by_case[cid] = row
-                traces_by_case[cid] = trace
-                completed += 1
-                u = trace["model"]["usage"]
-                print(
-                    f"[{completed}/{total}] {cid}: calls={u['calls']} "
-                    f"in={u['input_tokens']} out={u['output_tokens']} "
-                    f"allocs={len(row['allocations_json'])} unalloc={row['unallocated_budget_usd']}",
-                    flush=True,
-                )
+                try:
+                    cid, row, trace = _run_one(req)
+                    rows_by_case[cid] = row
+                    traces_by_case[cid] = trace
+                    completed += 1
+                    u = trace["model"]["usage"]
+                    elapsed = time.time() - t_start
+                    print(
+                        f"[{completed}/{total}] {cid}: calls={u['calls']} "
+                        f"in={u['input_tokens']} out={u['output_tokens']} "
+                        f"allocs={len(row['allocations_json'])} unalloc={row['unallocated_budget_usd']} "
+                        f"({elapsed:.0f}s)",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    errors.append((req.case_id, f"{type(exc).__name__}: {exc}"))
+                    print(
+                        f"[ERR] {req.case_id}: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
                 fut_map = {ex.submit(_run_one, req): req for req in pending_requests}
@@ -395,22 +564,55 @@ def run(args: argparse.Namespace) -> int:
     write_output(output_path, output_rows)
 
     # Sum exact usage across ALL traces in this run (including resumed cases!)
-    plan_calls = sum(int(traces_by_case[r.case_id]["model"]["usage"]["calls"]) for r in requests)
-    plan_in = sum(int(traces_by_case[r.case_id]["model"]["usage"]["input_tokens"]) for r in requests)
-    plan_cached = sum(int(traces_by_case[r.case_id]["model"]["usage"].get("cached_input_tokens", 0)) for r in requests)
-    plan_out = sum(int(traces_by_case[r.case_id]["model"]["usage"]["output_tokens"]) for r in requests)
+    plan_calls = 0
+    plan_in = 0
+    plan_cached = 0
+    plan_out = 0
+    breakdown_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in requests:
+        t_model = traces_by_case[r.case_id]["model"]
+        t_usage = t_model["usage"]
+        p_key = (str(t_model.get("provider", client.provider)), str(t_model.get("name", client.model)))
+        c_calls = int(t_usage["calls"])
+        c_in = int(t_usage["input_tokens"])
+        c_cached = int(t_usage.get("cached_input_tokens", 0))
+        c_out = int(t_usage["output_tokens"])
+        plan_calls += c_calls
+        plan_in += c_in
+        plan_cached += c_cached
+        plan_out += c_out
+        bucket = breakdown_map.setdefault(
+            p_key,
+            {
+                "provider": p_key[0],
+                "model": p_key[1],
+                "requests": 0,
+                "calls": 0,
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "output_tokens": 0,
+            },
+        )
+        bucket["requests"] += 1
+        bucket["calls"] += c_calls
+        bucket["input_tokens"] += c_in
+        bucket["cached_input_tokens"] += c_cached
+        bucket["output_tokens"] += c_out
+
+    planning_breakdown = [breakdown_map[k] for k in sorted(breakdown_map)]
     first_model = traces_by_case[requests[0].case_id]["model"]
     provider = str(first_model.get("provider", client.provider))
     model_name = str(first_model.get("name", client.model))
 
-    vision_usage = _load_vision_usage(args.vision_cache.resolve()) if isinstance(client, CodexExecClient) else None
+    vision_usage = _load_vision_usage(vision_cache_path) if isinstance(client, CodexExecClient) else None
     input_rate, output_rate, rate_source = _rates(
+        provider,
         model_name,
         args.input_price_per_million,
         args.output_price_per_million,
     )
-    usage_path.parent.mkdir(parents=True, exist_ok=True)
-    usage_path.write_text(
+    _write_text_atomic(
+        usage_path,
         usage_markdown(
             provider=provider,
             model=model_name,
@@ -423,9 +625,8 @@ def run(args: argparse.Namespace) -> int:
             input_rate=input_rate,
             output_rate=output_rate,
             rate_source=rate_source,
+            planning_breakdown=planning_breakdown,
         ),
-        encoding="utf-8",
-        newline="\n",
     )
     print(
         f"Wrote {len(output_rows)} plans to {output_path}; traces to {trace_dir}; "
