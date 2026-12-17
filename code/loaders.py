@@ -6,10 +6,24 @@ import contextlib
 import csv
 import re
 import sqlite3
+import sys
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
+
+
+def _configure_csv_field_limit() -> None:
+    limit = min(sys.maxsize, 2**31 - 1)
+    while limit >= 64 * 1024 * 1024:
+        try:
+            csv.field_size_limit(limit)
+            return
+        except OverflowError:
+            limit //= 10
+
+
+_configure_csv_field_limit()
 
 from schemas import (
     ABTestArmRow,

@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -124,8 +125,63 @@ def _extract_video_frame(path: Path, at_seconds: float) -> Image.Image:
     return Image.frombytes("RGB", (width, height), raw)
 
 
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value >= 0 else 0
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return 0
+
+
+_REPLACE_LOCKS_GUARD = threading.Lock()
+_REPLACE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _replace_lock_for(dst: Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(str(dst)))
+    with _REPLACE_LOCKS_GUARD:
+        lock = _REPLACE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPLACE_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_replace(src: Path, dst: Path, attempts: int = 60) -> None:
+    last_exc: Exception | None = None
+    with _replace_lock_for(dst):
+        for attempt in range(attempts):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                delay = min(0.05, 0.002 * (attempt + 1) + random.uniform(0.0, 0.005))
+                time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
 def _video_duration_and_size(path: Path) -> tuple[float, tuple[int, int]]:
     import imageio_ffmpeg
+
+    if path.stat().st_size == 0:
+        raise OSError(f"Video file is empty: {path}")
+    probe = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    stderr_txt = probe.stderr or ""
+    if "Video:" not in stderr_txt:
+        raise OSError(f"Could not load video metadata from {path}")
 
     reader = imageio_ffmpeg.read_frames(str(path), pix_fmt="rgb24")
     try:
@@ -295,10 +351,11 @@ def _run_codex_vision(
             if item.get("type") == "agent_message" and item.get("text"):
                 final_text = str(item["text"])
         elif event.get("type") == "turn.completed":
-            raw_usage = event.get("usage") or {}
-            usage["input_tokens"] += int(raw_usage.get("input_tokens") or 0)
-            usage["cached_input_tokens"] += int(raw_usage.get("cached_input_tokens") or 0)
-            usage["output_tokens"] += int(raw_usage.get("output_tokens") or 0)
+            raw_usage = event.get("usage")
+            if isinstance(raw_usage, dict):
+                usage["input_tokens"] += _safe_nonneg_int(raw_usage.get("input_tokens"))
+                usage["cached_input_tokens"] += _safe_nonneg_int(raw_usage.get("cached_input_tokens"))
+                usage["output_tokens"] += _safe_nonneg_int(raw_usage.get("output_tokens"))
 
     if not final_text:
         raise RuntimeError(
@@ -486,9 +543,9 @@ def build_vision_cache(
 
     def _save() -> None:
         total_calls = len(assets)
-        total_in = sum(int((a.get("usage") or {}).get("input_tokens", 0)) for a in assets.values())
-        total_cached = sum(int((a.get("usage") or {}).get("cached_input_tokens", 0)) for a in assets.values())
-        total_out = sum(int((a.get("usage") or {}).get("output_tokens", 0)) for a in assets.values())
+        total_in = sum(_safe_nonneg_int((a.get("usage") or {}).get("input_tokens")) for a in assets.values())
+        total_cached = sum(_safe_nonneg_int((a.get("usage") or {}).get("cached_input_tokens")) for a in assets.values())
+        total_out = sum(_safe_nonneg_int((a.get("usage") or {}).get("output_tokens")) for a in assets.values())
         payload = {
             "provider": "codex-cli",
             "model": resolved_model,
@@ -514,7 +571,7 @@ def build_vision_cache(
             ) as fh:
                 tmp_path = Path(fh.name)
                 fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-            os.replace(tmp_path, cache_path)
+            _atomic_replace(tmp_path, cache_path)
             tmp_path = None
         finally:
             if tmp_path is not None and tmp_path.exists():

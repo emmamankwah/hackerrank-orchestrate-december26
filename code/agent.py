@@ -326,13 +326,25 @@ REQUIRED_RETRIEVAL_TOOLS = {
 
 
 def _decimal(value: Any) -> Decimal | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         result = Decimal(str(value))
         return result if result.is_finite() else None
     except (InvalidOperation, ValueError):
         return None
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value >= 0 else 0
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return 0
 
 
 def _money(value: Decimal) -> float:
@@ -918,10 +930,11 @@ class CodexExecClient:
                 if item.get("type") == "agent_message" and item.get("text"):
                     final_text = str(item["text"])
             elif etype == "turn.completed":
-                raw_usage = event.get("usage") or {}
-                usage["input_tokens"] += int(raw_usage.get("input_tokens") or 0)
-                usage["cached_input_tokens"] += int(raw_usage.get("cached_input_tokens") or 0)
-                usage["output_tokens"] += int(raw_usage.get("output_tokens") or 0)
+                raw_usage = event.get("usage")
+                if isinstance(raw_usage, dict):
+                    usage["input_tokens"] += _safe_nonneg_int(raw_usage.get("input_tokens"))
+                    usage["cached_input_tokens"] += _safe_nonneg_int(raw_usage.get("cached_input_tokens"))
+                    usage["output_tokens"] += _safe_nonneg_int(raw_usage.get("output_tokens"))
 
         if not final_text:
             raise RuntimeError(
@@ -1008,16 +1021,29 @@ class CampaignAgent:
                 tools=TOOL_DEFINITIONS,
             )
             usage["model"] = response.get("model") or self.client.model
-            response_usage = response.get("usage") or {}
-            in_tokens = int(response_usage.get("input_tokens", 0))
-            out_tokens = int(response_usage.get("output_tokens", 0))
-            if in_tokens < 0 or out_tokens < 0:
+            response_usage = response.get("usage")
+            if response_usage is None:
+                response_usage = {}
+            if not isinstance(response_usage, dict):
                 raise RuntimeError("provider returned invalid token usage")
-            usage["input_tokens"] += in_tokens
-            usage["output_tokens"] += out_tokens
+            raw_in = response_usage.get("input_tokens", 0)
+            raw_out = response_usage.get("output_tokens", 0)
+            if (
+                isinstance(raw_in, bool)
+                or not isinstance(raw_in, int)
+                or raw_in < 0
+                or isinstance(raw_out, bool)
+                or not isinstance(raw_out, int)
+                or raw_out < 0
+            ):
+                raise RuntimeError("provider returned invalid token usage")
+            usage["input_tokens"] += raw_in
+            usage["output_tokens"] += raw_out
             usage["calls"] += 1
 
-            blocks = response["content"]
+            blocks = response.get("content")
+            if not isinstance(blocks, list) or any(not isinstance(b, dict) for b in blocks):
+                raise RuntimeError("model response contained non-object content block")
             messages.append({"role": "assistant", "content": blocks})
             tool_uses = [
                 block for block in blocks if block.get("type") == "tool_use"
@@ -1031,8 +1057,18 @@ class CampaignAgent:
 
             tool_results = []
             for call in tool_uses:
-                name = str(call.get("name") or "")
-                args = call.get("input") or {}
+                call_id = call.get("id")
+                name = call.get("name")
+                raw_input = call.get("input")
+                if not isinstance(call_id, str) or not call_id.strip():
+                    raise RuntimeError("model returned malformed tool_use block: missing id")
+                if not isinstance(name, str) or not name.strip():
+                    raise RuntimeError("model returned malformed tool_use block: missing name")
+                if raw_input is not None and not isinstance(raw_input, dict):
+                    raise RuntimeError(
+                        f"model returned malformed tool_use block for {name}: input must be an object"
+                    )
+                args = raw_input or {}
                 result = tools.dispatch(name, args)
                 retrieved.update(result.source_ids)
                 trace_tool_calls.append(
@@ -1046,7 +1082,7 @@ class CampaignAgent:
                 tool_results.append(
                     {
                         "type": "tool_result",
-                        "tool_use_id": call["id"],
+                        "tool_use_id": call_id,
                         "content": result.api_content(),
                     }
                 )

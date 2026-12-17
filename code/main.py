@@ -7,6 +7,8 @@ import concurrent.futures
 import csv
 import json
 import os
+import random
+import re
 import sys
 import tempfile
 import threading
@@ -46,19 +48,66 @@ def _json_cell(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+_SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _norm_abs_path(path: Path) -> str:
+    text = os.path.abspath(str(path))
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+    return os.path.normcase(text)
+
+
+_REPLACE_LOCKS_GUARD = threading.Lock()
+_REPLACE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _replace_lock_for(dst: Path) -> threading.Lock:
+    key = _norm_abs_path(dst)
+    with _REPLACE_LOCKS_GUARD:
+        lock = _REPLACE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPLACE_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_replace(src: Path, dst: Path, attempts: int = 60) -> None:
+    last_exc: Exception | None = None
+    with _replace_lock_for(dst):
+        for attempt in range(attempts):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                delay = min(0.05, 0.002 * (attempt + 1) + random.uniform(0.0, 0.005))
+                time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
 def _safe_case_path(base_dir: Path, case_id: str) -> Path:
     if (
-        not case_id
-        or case_id in (".", "..")
-        or "/" in case_id
-        or "\\" in case_id
+        not isinstance(case_id, str)
+        or not (1 <= len(case_id) <= 128)
+        or not _SAFE_CASE_ID_RE.fullmatch(case_id)
         or ".." in case_id
-        or Path(case_id).name != case_id
+        or case_id.endswith((".", " "))
+        or case_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
     ):
         raise ValueError(f"Unsafe case_id for path: {case_id!r}")
-    root = base_dir.resolve()
-    target = (root / f"{case_id}.json").resolve()
-    if target.parent != root:
+    root = Path(os.path.abspath(str(base_dir)))
+    target = root / f"{case_id}.json"
+    if _norm_abs_path(target.parent) != _norm_abs_path(root):
         raise ValueError(f"Case path escapes directory {root}: {case_id!r}")
     return target
 
@@ -78,7 +127,7 @@ def _write_text_atomic(path: Path, text: str) -> None:
         ) as fh:
             tmp_path = Path(fh.name)
             fh.write(text)
-        os.replace(tmp_path, path)
+        _atomic_replace(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -112,7 +161,7 @@ def write_output(path: Path, rows: list[dict[str, Any]]) -> None:
                         serialized["rationale"].replace("\r\n", "\n").replace("\r", "\n")
                     )
                 writer.writerow(serialized)
-        os.replace(tmp_path, path)
+        _atomic_replace(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -383,6 +432,8 @@ def run(args: argparse.Namespace) -> int:
     trace_dir = args.traces.resolve()
     usage_path = args.usage_report.resolve()
     checkpoint_dir = trace_dir.parent / (trace_dir.name + "-rows")
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     store = DatasetStore(dataset_dir)
     requests = store.load_requests(requests_path)

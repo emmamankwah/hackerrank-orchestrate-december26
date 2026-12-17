@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import io
 import json
+import os
 import re
+import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +25,48 @@ _VISION_CACHE_LOCK = threading.Lock()
 _VISION_CACHES: dict[Path, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 
 
+def _read_bytes_shared(path: Path) -> bytes:
+    """Read file bytes allowing concurrent Windows os.replace (FILE_SHARE_DELETE)."""
+    if os.name != "nt":
+        return path.read_bytes()
+    kernel32 = ctypes.windll.kernel32
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel32.CreateFileW(
+        str(path),
+        GENERIC_READ,
+        FILE_SHARE_ALL,
+        None,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        err = ctypes.get_last_error()
+        if err == 2:
+            raise FileNotFoundError(str(path))
+        raise PermissionError(f"CreateFileW failed with WinError {err} for {path}")
+    try:
+        chunks: list[bytes] = []
+        buf = ctypes.create_string_buffer(65536)
+        bytes_read = ctypes.c_ulong(0)
+        while True:
+            ok = kernel32.ReadFile(handle, buf, 65536, ctypes.byref(bytes_read), None)
+            if not ok:
+                raise OSError(f"ReadFile failed for {path}")
+            if bytes_read.value == 0:
+                break
+            chunks.append(buf.raw[: bytes_read.value])
+        return b"".join(chunks)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def load_vision_cache(cache_path: Path | None = None) -> dict[str, Any]:
     path = (
         cache_path.resolve()
@@ -28,24 +74,44 @@ def load_vision_cache(cache_path: Path | None = None) -> dict[str, Any]:
         else (find_repo_root() / "challenge-artifacts" / "creative_vision_cache.json").resolve()
     )
     with _VISION_CACHE_LOCK:
-        try:
-            st = path.stat()
-            stamp: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            stamp = None
         cached = _VISION_CACHES.get(path)
-        if cached is not None and cached[0] == stamp:
-            return cached[1]
-        data: dict[str, Any] = {}
-        if stamp is not None:
+        for attempt in range(8):
             try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
+                st = path.stat()
+                stamp: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+            except FileNotFoundError:
+                if cached is not None and cached[1] and attempt < 3:
+                    time.sleep(0.002 * (attempt + 1))
+                    continue
+                _VISION_CACHES[path] = (None, {})
+                return {}
+            except OSError:
+                if attempt < 7:
+                    time.sleep(0.002 * (attempt + 1))
+                    continue
+                return cached[1] if cached is not None else {}
+
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+
+            try:
+                raw_text = _read_bytes_shared(path).decode("utf-8")
+                loaded = json.loads(raw_text)
                 if isinstance(loaded, dict) and isinstance(loaded.get("assets"), dict):
                     data = loaded["assets"]
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                data = {}
-        _VISION_CACHES[path] = (stamp, data)
-        return data
+                else:
+                    data = {}
+                _VISION_CACHES[path] = (stamp, data)
+                return data
+            except (PermissionError, FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+                if attempt < 7:
+                    time.sleep(0.002 * (attempt + 1))
+                    continue
+                if cached is not None:
+                    return cached[1]
+                _VISION_CACHES[path] = (stamp, {})
+                return {}
+        return cached[1] if cached is not None else {}
 
 
 def _file_sha256(path: Path) -> str:
@@ -355,6 +421,19 @@ def inspect_creative_media(
 
         try:
             import imageio_ffmpeg
+
+            if path.stat().st_size == 0:
+                raise OSError(f"Video file is empty: {raw_path}")
+            probe = subprocess.run(
+                [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            if "Video:" not in (probe.stderr or ""):
+                raise OSError(f"Could not load video metadata for {raw_path}")
 
             metadata = imageio_ffmpeg.read_frames(
                 str(path), pix_fmt="rgb24"

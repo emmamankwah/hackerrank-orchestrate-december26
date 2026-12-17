@@ -6,9 +6,15 @@ import math
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _reject_bool(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("boolean is not allowed for numeric field")
+    return value
 
 
 def _require_finite(value: Optional[float]) -> Optional[float]:
@@ -160,6 +166,11 @@ class AllocationItem(BaseModel):
     scope: ScopeRef
     allocation_usd: float
 
+    @field_validator("allocation_usd", mode="before")
+    @classmethod
+    def _no_bool(cls, v: Any) -> Any:
+        return _reject_bool(v)
+
     @field_validator("allocation_usd")
     @classmethod
     def _validate_finite(cls, v: float) -> float:
@@ -173,6 +184,11 @@ class PrimaryMetricOut(BaseModel):
     value: Optional[float]
     unit: str
     status: Literal["confirmed", "pending", "unavailable", "partial_window", "projected"]
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _no_bool(cls, v: Any) -> Any:
+        return _reject_bool(v)
 
     @field_validator("value")
     @classmethod
@@ -192,6 +208,11 @@ class SecondaryMetricOut(BaseModel):
     numerator: Optional[int] = None
     denominator: Optional[int] = None
 
+    @field_validator("value", "limit", "numerator", "denominator", mode="before")
+    @classmethod
+    def _no_bool(cls, v: Any) -> Any:
+        return _reject_bool(v)
+
     @field_validator("value", "limit")
     @classmethod
     def _validate_finite(cls, v: Optional[float]) -> Optional[float]:
@@ -206,6 +227,11 @@ class DecisionMetricItem(BaseModel):
     qualifying_outcomes: Optional[int] = None
     primary: PrimaryMetricOut
     secondary: SecondaryMetricOut
+
+    @field_validator("spend_usd", "qualifying_outcomes", mode="before")
+    @classmethod
+    def _no_bool(cls, v: Any) -> Any:
+        return _reject_bool(v)
 
     @field_validator("spend_usd")
     @classmethod
@@ -237,6 +263,11 @@ class ComparisonItem(BaseModel):
     fits_budget: Optional[bool] = None
     fits_deadline: Optional[bool] = None
 
+    @field_validator("estimated_cost_usd", "available_for_test_usd", mode="before")
+    @classmethod
+    def _no_bool(cls, v: Any) -> Any:
+        return _reject_bool(v)
+
     @field_validator("estimated_cost_usd", "available_for_test_usd")
     @classmethod
     def _validate_finite(cls, v: Optional[float]) -> Optional[float]:
@@ -258,6 +289,11 @@ class AgentPlanOutput(BaseModel):
     comparisons_json: list[ComparisonItem]
     evidence_refs_json: list[EvidenceRefItem]
     rationale: str = Field(min_length=1)
+
+    @field_validator("unallocated_budget_usd", mode="before")
+    @classmethod
+    def _no_bool(cls, v: Any) -> Any:
+        return _reject_bool(v)
 
     @field_validator("unallocated_budget_usd")
     @classmethod
