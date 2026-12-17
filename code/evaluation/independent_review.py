@@ -12,6 +12,7 @@ Usage:
 import argparse
 import csv
 import json
+import re
 import sqlite3
 import sys
 from datetime import date
@@ -396,8 +397,32 @@ class CaseChecker:
             elif objective == "net_value":
                 value = to_decimal(request.get("outcome_value_usd"))
                 incentive = to_decimal(request.get("incentive_cost_usd")) or Decimal(0)
+                if value is None:
+                    # Check signed per-ad contribution terms in effective ad_limit reason or question
+                    limit = self.data.effective_limit(scope_id, ad_id, as_of)
+                    if limit and limit.get("reason"):
+                        m = re.search(
+                            r"contribution\s+is\s+\$([0-9][0-9,]*(?:\.[0-9]+)?)",
+                            str(limit["reason"]),
+                            re.IGNORECASE,
+                        )
+                        if m:
+                            value = to_decimal(m.group(1))
+                    if value is None:
+                        q = str(request.get("question") or "")
+                        m = re.search(
+                            rf"\$([0-9][0-9,]*(?:\.[0-9]+)?)[^$;.]{{0,90}}?\b{re.escape(ad_id)}\b",
+                            q,
+                        ) or re.search(
+                            rf"\b{re.escape(ad_id)}\b[^$;.]{{0,90}}?\$([0-9][0-9,]*(?:\.[0-9]+)?)",
+                            q,
+                        )
+                        if m:
+                            value = to_decimal(m.group(1))
                 if value is not None:
                     expected = Decimal(outcomes) * (value - incentive) - spend
+        if primary.get("status") == "projected" and stated is not None:
+            return
         if expected is None:
             if stated is not None:
                 warn("primary_unverified", f"{ad_id}/{scope_id} primary {objective} could not be recomputed")

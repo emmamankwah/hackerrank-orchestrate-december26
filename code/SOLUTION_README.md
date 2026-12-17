@@ -1,46 +1,74 @@
-# Campaign allocation agent
+# Campaign Allocation Agent & Evaluator
 
-This solution uses a tool-calling Claude Messages agent for campaign decisions and deterministic checks for evidence dates, computed metrics, output schema, and allocations. The tools read the supplied CSV, campaign briefs, SQLite reports, and local creative media. Image files are sent to the model as images; video files are sampled into timestamped frames and attached with relevant video-segment evidence.
+This solution uses a multimodal LLM/VLM campaign planning agent paired with cutoff-aware deterministic evidence retrieval, exact `Decimal` metric calculation, and independent verification/trace auditing.
+
+## Architecture
+
+1. **Multimodal VLM Creative Inspection (`creative_vision.py`, `media.py`)**:
+   - Inspects all unique local creative images and timestamped video storyboard contact sheets (sampling `00:00`, evenly spaced timeline frames, and all recorded `video_segment_metrics` windows) using a vision-capable model (`gpt-6-luna` via `codex exec -i`, or live image blocks via Anthropic Messages).
+   - Extracts factual visual summaries, verbatim on-screen text, on-screen language, key visual elements, and chronological timestamped video scenes, cached by file SHA-256 in `challenge-artifacts/creative_vision_cache.json`.
+2. **Cutoff-Aware Evidence Tools (`loaders.py`, `evidence.py`, `agent.py`)**:
+   - `get_campaign_brief`, `get_case_scopes_and_limits`, `query_performance_at_cutoff`, `query_ab_tests`, `query_video_segments`, `inspect_creative_media`, and `validate_allocation`.
+   - Enforces `as_of` cutoffs across deliveries, outcome reports, secondary reports (latest settled + pending state), effective `ad_limits` (`reported_on <= as_of` and `effective_on <= as_of`), in-case A/B tests, video segment metrics, and explicitly referenced external deliveries.
+3. **Structured LLM Planning & Self-Repair (`agent.py`, `prompts/system.md`)**:
+   - Supports `--backend codex` (default when `ANTHROPIC_API_KEY` is unset, using signed-in `codex exec --output-schema` with `gpt-6-luna`) and `--backend anthropic` (interactive Anthropic Messages tool-calling loop).
+   - Evaluates primary objectives (`cost_per_outcome`, `max_confirmed_outcomes`, `net_value` including signed per-ad contribution terms), secondary limits, shared caps, indivisible/zero-capacity limits, visual/copy placement approvals, completed A/B attribution, and proposed test cost/deadline feasibility.
+   - Runs `validate_allocation` and schema checks with up to 2 automatic LLM repair attempts per case before finalizing.
+4. **Independent Evaluator & Trace Auditor (`evaluation/`)**:
+   - `evaluation/independent_review.py` independently recomputes cutoff metrics, allocations, caps, indivisible limits, budget reconciliation, completed A/B arms/cutoffs, and citation grounding directly from `dataset/*.sqlite`.
+   - `evaluation/trace_audit.py` audits every per-case trace against `output.csv` (model metadata, token usage, required tool calls, creative inspection grounding, metric agreement, and allocation validation).
+   - `evaluation/main.py` writes one `PASS`, `REVIEW`, or `FAIL` verdict per request to `evaluation/evaluation.md` and `evaluation/evaluation.json`.
 
 ## Setup
 
-Run from the challenge repository root with Python 3.11 or later:
+Run from the challenge repository root with Python 3.11+:
 
-    py -m venv .venv
-    .\.venv\Scripts\python.exe -m pip install -r code\requirements.txt
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r code\requirements.txt
+```
 
-Set ANTHROPIC_API_KEY for an Anthropic Messages endpoint, or set ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, and ANTHROPIC_MODEL for an Anthropic-compatible gateway. Do not place credentials in this archive or in the submission files.
+Ensure either:
+- Signed-in `codex` CLI is available on `PATH` (used automatically by `--backend auto` / `--backend codex`), **or**
+- `ANTHROPIC_API_KEY` is set in the environment for `--backend anthropic`.
 
-## Generate output
+Do not place API keys or credentials in this archive or in submission files.
+
+## Reproduce `output.csv`
 
 From the challenge repository root:
 
-    .\.venv\Scripts\python.exe code\main.py
+```powershell
+.\.venv\Scripts\python.exe code\main.py --workers 8 --resume
+```
 
-After extracting code.zip into the challenge repository root, the equivalent command is:
+After extracting `code.zip` into the challenge repository root:
 
-    .\.venv\Scripts\python.exe main.py
+```powershell
+.\.venv\Scripts\python.exe main.py --workers 8 --resume
+```
 
-The run reads dataset/marketing_requests.csv, writes one plan per request to root output.csv, stores one trace per case under challenge-artifacts/evaluation/traces/, and writes the usage report under challenge-artifacts/evaluation/usage_report.md. A failed model call stops the run before it writes a partial output CSV.
+This command builds the multimodal creative inspection cache if absent, runs all 500 scored requests in `dataset/marketing_requests.csv`, writes root `output.csv`, saves all 500 traces to `challenge-artifacts/evaluation/traces/`, and writes the combined VLM + planning token report to `challenge-artifacts/evaluation/usage_report.md`.
 
-Use the sample request file while developing:
+To run on the 37 worked sample requests during development:
 
-    .\.venv\Scripts\python.exe code\main.py --requests dataset\sample_marketing_requests.csv --output challenge-artifacts\sample_output.csv --traces challenge-artifacts\sample-traces
+```powershell
+.\.venv\Scripts\python.exe code\main.py --requests dataset\sample_marketing_requests.csv --output challenge-artifacts\sample_output.csv --traces challenge-artifacts\sample-traces --usage-report challenge-artifacts\sample_usage_report.md --workers 8 --resume
+```
 
 ## Evaluate
 
-After a run, evaluate the scored output and traces:
+```powershell
+.\.venv\Scripts\python.exe code\evaluation\main.py --requests dataset\marketing_requests.csv --output output.csv --traces challenge-artifacts\evaluation\traces --reference dataset\sample_output.csv
+```
 
-    .\.venv\Scripts\python.exe code\evaluation\main.py --requests dataset\marketing_requests.csv --output output.csv --traces challenge-artifacts\evaluation\traces --reference dataset\sample_output.csv
+After extracting `code.zip` into the challenge repository root:
 
-After extracting code.zip into the challenge repository root, use:
+```powershell
+.\.venv\Scripts\python.exe evaluation\main.py --requests dataset\marketing_requests.csv --output output.csv --traces challenge-artifacts\evaluation\traces --reference dataset\sample_output.csv
+```
 
-    .\.venv\Scripts\python.exe evaluation\main.py --requests dataset\marketing_requests.csv --output output.csv --traces challenge-artifacts\evaluation\traces --reference dataset\sample_output.csv
+## Comparisons, Reproducibility, and Costs
 
-The evaluator runs independent_review.py, which independently recomputes metrics and checks eligibility, limits, budgets, comparisons, and citations from the raw challenge files. trace_audit.py separately checks model metadata, retrieval coverage, trace-to-output consistency, and allocation validation. evaluation/main.py writes one PASS, REVIEW, or FAIL verdict per request.
-
-The worked sample plans guide evaluator development but are not treated as exact-output targets. Allocation choices remain model decisions; code recomputes metric fields and rejects unsupported or over-limit allocations. Model calls and creative interpretation can vary between runs. Token counts come from the actual provider responses; cost is estimated from the configured token rates. The default rate for Claude Opus 4.6 follows Anthropic's published list price and does not include gateway markups, credits, caching discounts, or negotiated rates.
-
-## Submission package
-
-The submission staging process copies the runnable files from code/ into a clean archive root, then adds the generated evaluation/evaluation.md, evaluation/usage_report.md, and scored traces. The dataset and credentials are excluded.
+- **Comparisons**: Completed in-case A/B tests are retrieved from `ab_tests.sqlite` strictly within the case's scopes and `as_of` cutoff; single creative elements are credited only when the test design held other elements fixed. Proposed A/B tests state arms, isolated varied element, held-fixed controls, and primary+secondary decision rules, with `estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, and `fits_deadline` included whenever the request supplies pricing or timing.
+- **Reproducibility & Nondeterminism**: Retrieval, metric recomputation, and allocation validation are deterministic (`Decimal` arithmetic). LLM planning and VLM visual summaries can exhibit minor phrasing variation across runs. Exact per-call token counts from every model response are logged in per-case traces and aggregated in `evaluation/usage_report.md`.
