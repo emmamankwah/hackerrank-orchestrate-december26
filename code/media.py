@@ -5,16 +5,69 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import re
 from pathlib import Path
 from typing import Any
 
 from evidence import format_ms_range
-from loaders import DatasetStore
+from loaders import DatasetStore, find_repo_root
 from schemas import RequestRecord
 
 
 MAX_IMAGE_EDGE = 1280
+_VISION_CACHE: dict[str, Any] | None = None
+
+
+def load_vision_cache(cache_path: Path | None = None) -> dict[str, Any]:
+    global _VISION_CACHE
+    if cache_path is None and _VISION_CACHE is not None:
+        return _VISION_CACHE
+    path = cache_path or (find_repo_root() / "challenge-artifacts" / "creative_vision_cache.json")
+    data: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("assets"), dict):
+                data = loaded["assets"]
+        except json.JSONDecodeError:
+            data = {}
+    if cache_path is None:
+        _VISION_CACHE = data
+    return data
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _format_vision_analysis(entry: dict[str, Any], label: str) -> list[str]:
+    analysis = entry.get("analysis") or {}
+    lines = [f"VLM Visual Inspection ({label}):"]
+    if entry.get("duration_seconds") is not None:
+        lines.append(f"  Duration: {entry['duration_seconds']}s ({entry.get('dimensions')})")
+    if analysis.get("visual_summary"):
+        lines.append(f"  Visual summary: {analysis['visual_summary']}")
+    if analysis.get("on_screen_text"):
+        lines.append(f"  On-screen text: {analysis['on_screen_text']}")
+    if analysis.get("text_language"):
+        lines.append(f"  On-screen text language: {analysis['text_language']}")
+    elements = analysis.get("key_visual_elements") or []
+    if elements:
+        lines.append("  Key visual elements: " + "; ".join(str(e) for e in elements))
+    scenes = analysis.get("scenes") or []
+    if scenes:
+        lines.append("  Timestamped video scenes (from original video start):")
+        for sc in scenes:
+            lines.append(f"    [{sc.get('timestamp_range')}] {sc.get('description')}")
+    return lines
 
 
 def _safe_path(dataset_dir: Path, media_path: str) -> Path:
@@ -64,7 +117,11 @@ def _video_frame(path: Path, at_seconds: float) -> tuple[bytes, str]:
 
 
 def _frame_targets(
-    store: DatasetStore, ad_id: str, as_of: str, duration_seconds: float | None
+    store: DatasetStore,
+    ad_id: str,
+    as_of: str,
+    duration_seconds: float | None,
+    case_scope_ids: set[str] | None = None,
 ) -> list[tuple[int, str | None]]:
     from datetime import date
 
@@ -74,9 +131,10 @@ def _frame_targets(
         delivery = store.deliveries_by_id.get(delivery_id)
         if not delivery or delivery.ad_id != ad_id or delivery.delivery_date > cutoff:
             continue
+        if case_scope_ids is not None and delivery.scope_id not in case_scope_ids:
+            continue
         for row in rows:
             if row.reported_on <= cutoff:
-                # Prefer segments with more observed starts, then stronger retention.
                 retention = (
                     row.playbacks_at_end / row.playbacks_at_start
                     if row.playbacks_at_start
@@ -119,9 +177,12 @@ def _frame_targets(
 
 
 def inspect_creative_media(
-    store: DatasetStore, request: RequestRecord, ad_id: str
+    store: DatasetStore,
+    request: RequestRecord,
+    ad_id: str,
+    include_images: bool = True,
 ) -> dict[str, Any]:
-    """Return copy, actual image content, and auditable video frames for an ad."""
+    """Return copy, actual image content, VLM visual analysis, and auditable video frames for an ad."""
     ad = store.ads_by_id.get(ad_id)
     if ad is None:
         return {
@@ -131,6 +192,7 @@ def inspect_creative_media(
             "frames": [],
         }
 
+    vision_cache = load_vision_cache()
     source_ids = [ad_id]
     text_lines = [
         f"Ad ID: {ad.ad_id}",
@@ -149,6 +211,8 @@ def inspect_creative_media(
     ]
     if not media_paths:
         text_lines.append("No local media path is recorded for this ad.")
+    elif len(media_paths) > 1:
+        text_lines.append(f"Carousel/multi-asset creative with {len(media_paths)} media items in order.")
     resolved_paths = []
     for raw_path in media_paths:
         try:
@@ -164,25 +228,44 @@ def inspect_creative_media(
             text_lines.append(f"Recorded local media file is missing: {raw_path}")
             continue
         suffix = path.suffix.lower()
+        cached_entry = vision_cache.get(raw_path)
+        if cached_entry and cached_entry.get("sha256") != _file_sha256(path):
+            cached_entry = None
+
         if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
+            reference = (
+                "full image"
+                if len(resolved_paths) == 1
+                else f"carousel image {index} of {len(resolved_paths)}"
+            )
+            if not include_images and cached_entry:
+                frames.append(
+                    {
+                        "reference": reference,
+                        "media_path": raw_path,
+                        "dimensions": cached_entry.get("dimensions", ""),
+                        "sha256": cached_entry["sha256"],
+                    }
+                )
+                text_lines.append(
+                    f"Opened local {reference} ({cached_entry.get('dimensions')}) from {raw_path}."
+                )
+                text_lines.extend(_format_vision_analysis(cached_entry, reference))
+                continue
             try:
                 payload, dimensions = _image_frame(path)
                 digest = hashlib.sha256(payload).hexdigest()
-                images.append(
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "image/jpeg",
-                            "data": base64.b64encode(payload).decode("ascii"),
-                        },
-                    }
-                )
-                reference = (
-                    "full image"
-                    if len(resolved_paths) == 1
-                    else f"carousel image {index}"
-                )
+                if include_images:
+                    images.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/jpeg",
+                                "data": base64.b64encode(payload).decode("ascii"),
+                            },
+                        }
+                    )
                 frames.append(
                     {
                         "reference": reference,
@@ -194,6 +277,8 @@ def inspect_creative_media(
                 text_lines.append(
                     f"Opened local {reference} ({dimensions}) from {raw_path}."
                 )
+                if cached_entry:
+                    text_lines.extend(_format_vision_analysis(cached_entry, reference))
             except Exception as exc:
                 text_lines.append(
                     f"Local image {raw_path} could not be decoded: "
@@ -205,6 +290,31 @@ def inspect_creative_media(
             text_lines.append(
                 f"Unsupported local media type for {raw_path}: {suffix or '(no extension)'}."
             )
+            continue
+
+        if not include_images and cached_entry:
+            case_sids = {s.scope_id for s in store.scopes_by_case.get(request.case_id, [])}
+            targets = _frame_targets(
+                store,
+                ad_id,
+                request.as_of.isoformat(),
+                cached_entry.get("duration_seconds"),
+                case_scope_ids=case_sids,
+            )
+            for millis, segment_id in targets:
+                reference = f"original video at {format_ms_range(millis, millis)}"
+                frames.append(
+                    {
+                        "reference": reference,
+                        "media_path": raw_path,
+                        "dimensions": cached_entry.get("dimensions", ""),
+                        "sha256": cached_entry["sha256"],
+                        "segment_report_id": segment_id,
+                    }
+                )
+                if segment_id:
+                    source_ids.append(segment_id)
+            text_lines.extend(_format_vision_analysis(cached_entry, raw_path))
             continue
 
         try:
@@ -219,8 +329,13 @@ def inspect_creative_media(
                 metadata.close()
             duration = float(info.get("duration") or 0.0) or None
             if len(video_paths) == 1:
+                case_sids = {s.scope_id for s in store.scopes_by_case.get(request.case_id, [])}
                 targets = _frame_targets(
-                    store, ad_id, request.as_of.isoformat(), duration
+                    store,
+                    ad_id,
+                    request.as_of.isoformat(),
+                    duration,
+                    case_scope_ids=case_sids,
                 )
             else:
                 targets = [(0, None)]
@@ -232,16 +347,17 @@ def inspect_creative_media(
                 except (StopIteration, RuntimeError):
                     continue
                 digest = hashlib.sha256(payload).hexdigest()
-                images.append(
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": "image/jpeg",
-                            "data": base64.b64encode(payload).decode("ascii"),
-                        },
-                    }
-                )
+                if include_images:
+                    images.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/jpeg",
+                                "data": base64.b64encode(payload).decode("ascii"),
+                            },
+                        }
+                    )
                 reference = f"original video at {format_ms_range(millis, millis)}"
                 frames.append(
                     {
@@ -274,13 +390,15 @@ def inspect_creative_media(
                 text_lines.append(
                     f"Opened local video frame at {reference} from {raw_path} ({dimensions})."
                 )
+            if cached_entry:
+                text_lines.extend(_format_vision_analysis(cached_entry, raw_path))
         except Exception as exc:
             text_lines.append(
                 f"Local video {raw_path} could not be decoded: "
                 f"{type(exc).__name__}: {exc}"
             )
 
-    if resolved_paths and not images:
+    if resolved_paths and not images and not frames:
         text_lines.append("No decodable image or video frames were found.")
 
     return {
