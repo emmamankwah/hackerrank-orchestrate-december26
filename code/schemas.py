@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from typing import Any, Literal, Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _require_finite(value: Optional[float]) -> Optional[float]:
+    if value is not None and not math.isfinite(value):
+        raise ValueError("numeric value must be finite")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +160,12 @@ class AllocationItem(BaseModel):
     scope: ScopeRef
     allocation_usd: float
 
+    @field_validator("allocation_usd")
+    @classmethod
+    def _validate_finite(cls, v: float) -> float:
+        _require_finite(v)
+        return v
+
 
 class PrimaryMetricOut(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -160,6 +173,11 @@ class PrimaryMetricOut(BaseModel):
     value: Optional[float]
     unit: str
     status: Literal["confirmed", "pending", "unavailable", "partial_window", "projected"]
+
+    @field_validator("value")
+    @classmethod
+    def _validate_finite(cls, v: Optional[float]) -> Optional[float]:
+        return _require_finite(v)
 
 
 class SecondaryMetricOut(BaseModel):
@@ -174,6 +192,11 @@ class SecondaryMetricOut(BaseModel):
     numerator: Optional[int] = None
     denominator: Optional[int] = None
 
+    @field_validator("value", "limit")
+    @classmethod
+    def _validate_finite(cls, v: Optional[float]) -> Optional[float]:
+        return _require_finite(v)
+
 
 class DecisionMetricItem(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -183,6 +206,11 @@ class DecisionMetricItem(BaseModel):
     qualifying_outcomes: Optional[int] = None
     primary: PrimaryMetricOut
     secondary: SecondaryMetricOut
+
+    @field_validator("spend_usd")
+    @classmethod
+    def _validate_finite(cls, v: Optional[float]) -> Optional[float]:
+        return _require_finite(v)
 
 
 class CreativeRecommendationItem(BaseModel):
@@ -209,6 +237,11 @@ class ComparisonItem(BaseModel):
     fits_budget: Optional[bool] = None
     fits_deadline: Optional[bool] = None
 
+    @field_validator("estimated_cost_usd", "available_for_test_usd")
+    @classmethod
+    def _validate_finite(cls, v: Optional[float]) -> Optional[float]:
+        return _require_finite(v)
+
 
 class EvidenceRefItem(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -219,27 +252,17 @@ class EvidenceRefItem(BaseModel):
 class AgentPlanOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     allocations_json: list[AllocationItem]
-    unallocated_budget_usd: float
+    unallocated_budget_usd: float = Field(ge=0)
     decision_metrics_json: list[DecisionMetricItem]
     creative_recommendations_json: list[CreativeRecommendationItem]
     comparisons_json: list[ComparisonItem]
     evidence_refs_json: list[EvidenceRefItem]
     rationale: str = Field(min_length=1)
 
-
-# ---------------------------------------------------------------------------
-# Trace / Usage structures
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class UsageRecord:
-    provider: str
-    model: str
-    purpose: str
-    case_id: Optional[str]
-    input_tokens: int
-    output_tokens: int
-    cache_hit: bool = False
-    timestamp_utc: str = ""
-    extra: dict[str, Any] = field(default_factory=dict)
+    @field_validator("unallocated_budget_usd")
+    @classmethod
+    def _validate_unallocated(cls, v: float) -> float:
+        _require_finite(v)
+        if v < 0:
+            raise ValueError("unallocated_budget_usd must be >= 0")
+        return v

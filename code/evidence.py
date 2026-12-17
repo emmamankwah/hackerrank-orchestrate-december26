@@ -26,14 +26,36 @@ def _round2(val: Decimal) -> float:
 
 def format_ms_range(start_ms: int, end_ms: int) -> str:
     def _fmt(ms: int) -> str:
-        total_sec = ms / 1000.0
+        total_sec = round(ms / 100.0) / 10.0
         mins = int(total_sec // 60)
-        rem = total_sec - mins * 60
+        rem = round(total_sec - mins * 60, 1)
         if abs(rem - round(rem)) < 1e-6:
             return f"{mins:02d}:{int(round(rem)):02d}"
         return f"{mins:02d}:{rem:04.1f}"
 
     return f"{_fmt(start_ms)}-{_fmt(end_ms)}"
+
+
+_BUDGET_PREFIX_RE = re.compile(
+    r"(?:\b(?:budget|cap|caps|limit|limits|last|remaining|spend|spending|block|more|reserve|reservation|cost|fee|price)\b\s*(?:(?:is|of|at|to|for|up\s+to|=|:)\s*)*)$",
+    re.IGNORECASE,
+)
+_BUDGET_SUFFIX_RE = re.compile(
+    r"^\s*(?:usd\s+)?\b(?:budget|cap|caps|limit|limits|reservation|reservations|block|blocks|spend|spending|ceiling|booking|bookings|max|maximum)\b",
+    re.IGNORECASE,
+)
+_DOLLAR_AMOUNT_RE = re.compile(
+    r"(-\s*\$|\$\s*-|\$)([0-9][0-9,]*(?:\.[0-9]+)?)"
+)
+_ANY_AD_RE = re.compile(r"\bad_\d+\b", re.IGNORECASE)
+
+
+def _is_budget_amount(text: str, dollar_pos: int, number_end: int) -> bool:
+    prefix = text[max(0, dollar_pos - 28) : dollar_pos]
+    if _BUDGET_PREFIX_RE.search(prefix):
+        return True
+    suffix = text[number_end : number_end + 28]
+    return bool(_BUDGET_SUFFIX_RE.match(suffix))
 
 
 def _parse_signed_contribution_usd(
@@ -44,28 +66,57 @@ def _parse_signed_contribution_usd(
         return req.outcome_value_usd
     if limit_rule and limit_rule.reason:
         m = re.search(
-            r"contribution\s+is\s+\$([0-9][0-9,]*(?:\.[0-9]+)?)",
+            r"contribution\s+is\s+(-\s*\$|\$\s*-|\$)([0-9][0-9,]*(?:\.[0-9]+)?)",
             limit_rule.reason,
             re.IGNORECASE,
         )
         if m:
             try:
-                return Decimal(m.group(1).replace(",", ""))
+                val = Decimal(m.group(2).replace(",", ""))
+                return -val if "-" in m.group(1) else val
             except InvalidOperation:
                 pass
     q = req.question or ""
-    m = re.search(
-        rf"\$([0-9][0-9,]*(?:\.[0-9]+)?)[^$;.]{{0,90}}?\b{re.escape(ad_id)}\b",
-        q,
-    ) or re.search(
-        rf"\b{re.escape(ad_id)}\b[^$;.]{{0,90}}?\$([0-9][0-9,]*(?:\.[0-9]+)?)",
-        q,
-    )
-    if m:
-        try:
-            return Decimal(m.group(1).replace(",", ""))
-        except InvalidOperation:
-            pass
+    ad_re = re.compile(rf"\b{re.escape(ad_id)}\b", re.IGNORECASE)
+    for clause in re.split(r"(?:(?<!\d)\.(?!\d)|[;\n])+", q):
+        occ = ad_re.search(clause)
+        if not occ:
+            continue
+        # 1. Prefer amounts AFTER ad_id within the same clause (up to the next distinct ad_id)
+        after_start = occ.end()
+        next_other = None
+        for other in _ANY_AD_RE.finditer(clause, after_start):
+            if other.group(0).lower() != ad_id.lower():
+                next_other = other
+                break
+        after_end = next_other.start() if next_other else len(clause)
+        for m in _DOLLAR_AMOUNT_RE.finditer(clause, after_start, after_end):
+            if _is_budget_amount(clause, m.start(1), m.end(2)):
+                continue
+            if next_other is not None:
+                tail_to_other = clause[m.end(2) : next_other.start()]
+                if re.search(r"\bfor\s*$", tail_to_other, re.IGNORECASE):
+                    continue
+            try:
+                val = Decimal(m.group(2).replace(",", ""))
+                return -val if "-" in m.group(1) else val
+            except InvalidOperation:
+                pass
+
+        # 2. Fallback to amounts BEFORE ad_id within the same clause (after any prior distinct ad_id)
+        before_start = 0
+        for other in _ANY_AD_RE.finditer(clause, 0, occ.start()):
+            if other.group(0).lower() != ad_id.lower():
+                before_start = other.end()
+        before_matches = list(_DOLLAR_AMOUNT_RE.finditer(clause, before_start, occ.start()))
+        for m in reversed(before_matches):
+            if _is_budget_amount(clause, m.start(1), m.end(2)):
+                continue
+            try:
+                val = Decimal(m.group(2).replace(",", ""))
+                return -val if "-" in m.group(1) else val
+            except InvalidOperation:
+                pass
     return None
 def get_effective_ad_limit(
     store: DatasetStore, scope_id: str, ad_id: str, as_of: date
@@ -101,6 +152,12 @@ def get_latest_outcome_state(
                 pending.report_id,
             ):
                 pending = r
+    if settled is not None and pending is not None:
+        if (settled.reported_on, settled.report_id) >= (
+            pending.reported_on,
+            pending.report_id,
+        ):
+            pending = None
     return settled, pending
 
 
@@ -118,7 +175,13 @@ def get_all_latest_outcomes(
     for r in store.outcomes_by_delivery.get(delivery_id, []):
         if r.reported_on <= as_of:
             prev = by_event.get(r.event)
-            if prev is None or (r.reported_on, r.report_id) > (
+            if prev is None:
+                by_event[r.event] = r
+            elif prev.count is not None and r.count is None:
+                continue
+            elif prev.count is None and r.count is not None:
+                by_event[r.event] = r
+            elif (r.reported_on, r.report_id) > (
                 prev.reported_on,
                 prev.report_id,
             ):
@@ -147,6 +210,12 @@ def get_latest_secondary_state(
                 pending.report_id,
             ):
                 pending = r
+    if settled is not None and pending is not None:
+        if (settled.reported_on, settled.report_id) >= (
+            pending.reported_on,
+            pending.report_id,
+        ):
+            pending = None
     return settled, pending
 
 
@@ -304,7 +373,7 @@ def compute_pair_metrics(
             if outcomes_sum > 0:
                 primary_value = _round2(total_spend / Decimal(outcomes_sum))
             else:
-                primary_status = "unavailable"
+                primary_status = "pending" if outcomes_pending_dates else "unavailable"
         elif req.objective == "max_confirmed_outcomes":
             primary_value = int(outcomes_sum)
         elif req.objective == "net_value":
@@ -331,12 +400,10 @@ def compute_pair_metrics(
         exact_pct = Decimal(sec_num) / Decimal(sec_den) * Decimal(100)
         sec_value = _round2(exact_pct)
         sec_status = "partial_window" if sec_pending_dates else "confirmed"
-        # Check consistency with rounded value as verified by independent reviewer
-        basis = Decimal(str(sec_value))
         if req.secondary_operator == "<=":
-            sec_meets_limit = basis <= req.secondary_limit_pct
+            sec_meets_limit = exact_pct <= req.secondary_limit_pct
         elif req.secondary_operator == ">=":
-            sec_meets_limit = basis >= req.secondary_limit_pct
+            sec_meets_limit = exact_pct >= req.secondary_limit_pct
     elif sec_pending_dates:
         sec_status = "pending"
     else:
@@ -496,14 +563,15 @@ def build_case_performance(
             for d in p_deliveries:
                 by_scope.setdefault(d.scope_id, []).append(d)
             for sid in sorted(by_scope):
-                sc = store.scopes_by_id[sid]
+                sc = store.scopes_by_id.get(sid)
+                if sc is None:
+                    continue
                 pm = compute_pair_metrics(store, req, sc, ad.ad_id, by_scope[sid])
                 pm["ad_source"] = "peer"
                 pm["brand"] = ad.brand
                 peer_benchmarks.append(pm)
 
     referenced_deliveries: list[dict[str, Any]] = []
-    import re
     seen_ref_dids: set[str] = set()
     for did in re.findall(r"\bdelivery_\d+\b", req.question or ""):
         if did in seen_ref_dids:
@@ -572,9 +640,6 @@ def build_case_ab_tests(store: DatasetStore, req: RequestRecord) -> dict[str, An
         for d in store.deliveries_by_scope.get(sid, [])
         if d.delivery_date <= req.as_of
     }
-    # Also allow campaign-level AB tests where deliveries belong to campaign ads <= as_of
-    campaign_ad_ids = {a.ad_id for a in store.ads_by_campaign.get(req.campaign_id, [])}
-
     matching_cids: set[str] = set()
     for did in case_delivery_ids:
         for row in store.ab_tests_by_delivery.get(did, []):
@@ -585,7 +650,10 @@ def build_case_ab_tests(store: DatasetStore, req: RequestRecord) -> dict[str, An
 
     comparisons: list[dict[str, Any]] = []
     for cid in sorted(matching_cids):
-        rows = [r for r in store.ab_tests_by_id[cid] if r.reported_on <= req.as_of]
+        all_cid_rows = store.ab_tests_by_id[cid]
+        if any(r.reported_on > req.as_of for r in all_cid_rows):
+            continue
+        rows = list(all_cid_rows)
         if not rows:
             continue
         arms_map: dict[str, list[ABTestArmRow]] = {}
@@ -604,7 +672,7 @@ def build_case_ab_tests(store: DatasetStore, req: RequestRecord) -> dict[str, An
                     and delivery.delivery_date <= req.as_of
                 ):
                     cutoff_arm_rows.append(row)
-            dids = [r.delivery_id for r in cutoff_arm_rows]
+            dids = list(dict.fromkeys(r.delivery_id for r in cutoff_arm_rows))
             deliveries = [
                 store.deliveries_by_id[did]
                 for did in dids
@@ -615,17 +683,28 @@ def build_case_ab_tests(store: DatasetStore, req: RequestRecord) -> dict[str, An
             # Use the first delivery's scope (or summarize across deliveries)
             ad_ids = sorted({d.ad_id for d in deliveries})
             scope_ids = sorted({d.scope_id for d in deliveries})
-            first_scope = store.scopes_by_id[deliveries[0].scope_id]
+            first_scope = store.scopes_by_id.get(deliveries[0].scope_id)
+            if first_scope is None:
+                continue
             pooled = compute_pair_metrics(store, req, first_scope, ad_ids[0], deliveries)
+            assignment_methods = list(
+                dict.fromkeys(r.assignment_method for r in cutoff_arm_rows if r.assignment_method)
+            )
+            changed_elements = list(
+                dict.fromkeys(r.changed_element for r in cutoff_arm_rows if r.changed_element)
+            )
+            held_fixed_vals = list(
+                dict.fromkeys(r.held_fixed for r in cutoff_arm_rows if r.held_fixed)
+            )
             arm_summaries.append(
                 {
                     "arm_id": arm_id,
                     "ad_ids": ad_ids,
                     "scope_ids": scope_ids,
                     "delivery_ids": dids,
-                    "assignment_method": cutoff_arm_rows[0].assignment_method,
-                    "changed_element": cutoff_arm_rows[0].changed_element,
-                    "held_fixed": cutoff_arm_rows[0].held_fixed,
+                    "assignment_method": "; ".join(assignment_methods),
+                    "changed_element": "; ".join(changed_elements),
+                    "held_fixed": "; ".join(held_fixed_vals),
                     "reported_on": max(r.reported_on for r in cutoff_arm_rows).isoformat(),
                     "pooled_metrics": {
                         "spend_usd": pooled["spend_usd"],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import re
 import sqlite3
@@ -32,7 +33,7 @@ def find_repo_root(start: Path | None = None) -> Path:
     for candidate in [cwd, *cwd.parents]:
         if (candidate / "dataset" / "marketing_requests.csv").is_file():
             return candidate
-    return Path(__file__).resolve().parents[1]
+    return cwd
 
 
 REPO_ROOT = find_repo_root()
@@ -55,13 +56,14 @@ def parse_decimal(value: object) -> Optional[Decimal]:
     if text == "":
         return None
     try:
-        return Decimal(text)
+        result = Decimal(text)
     except InvalidOperation:
         return None
+    return result if result.is_finite() else None
 
 
 def _connect_ro(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -113,7 +115,7 @@ class DatasetStore:
                 self.brief_paths[cid] = path
 
     def _load_scopes(self) -> None:
-        with _connect_ro(self.dataset_dir / "case_scopes.sqlite") as conn:
+        with contextlib.closing(_connect_ro(self.dataset_dir / "case_scopes.sqlite")) as conn:
             for row in conn.execute("SELECT * FROM case_scopes"):
                 scope = CaseScope(
                     scope_id=row["scope_id"],
@@ -135,7 +137,7 @@ class DatasetStore:
                     self.scopes_by_case.setdefault(scope.case_id, []).append(scope)
 
     def _load_ads(self) -> None:
-        with _connect_ro(self.dataset_dir / "ads.sqlite") as conn:
+        with contextlib.closing(_connect_ro(self.dataset_dir / "ads.sqlite")) as conn:
             for row in conn.execute("SELECT * FROM ads"):
                 ad = AdRecord(
                     ad_id=row["ad_id"],
@@ -150,10 +152,13 @@ class DatasetStore:
                 self.ads_by_campaign.setdefault(ad.campaign_id, []).append(ad)
 
     def _load_deliveries(self) -> None:
-        with _connect_ro(self.dataset_dir / "delivery_report.sqlite") as conn:
+        with contextlib.closing(_connect_ro(self.dataset_dir / "delivery_report.sqlite")) as conn:
             for row in conn.execute("SELECT * FROM delivery_report"):
                 ddate = parse_date(row["delivery_date"])
-                assert ddate is not None
+                if ddate is None:
+                    raise ValueError(
+                        f"Missing or invalid delivery_date for delivery {row['delivery_id']}"
+                    )
                 rec = DeliveryRecord(
                     delivery_id=row["delivery_id"],
                     scope_id=row["scope_id"],
@@ -172,10 +177,13 @@ class DatasetStore:
                 self.source_dates[rec.delivery_id] = ("delivery", rec.delivery_date)
 
     def _load_outcomes(self) -> None:
-        with _connect_ro(self.dataset_dir / "outcome_reports.sqlite") as conn:
+        with contextlib.closing(_connect_ro(self.dataset_dir / "outcome_reports.sqlite")) as conn:
             for row in conn.execute("SELECT * FROM outcome_reports"):
                 rdate = parse_date(row["reported_on"])
-                assert rdate is not None
+                if rdate is None:
+                    raise ValueError(
+                        f"Missing or invalid reported_on for outcome report {row['report_id']}"
+                    )
                 rec = OutcomeReport(
                     report_id=row["report_id"],
                     delivery_id=row["delivery_id"],
@@ -190,10 +198,13 @@ class DatasetStore:
                 self.source_dates[rec.report_id] = ("outcome_report", rec.reported_on)
 
     def _load_secondary(self) -> None:
-        with _connect_ro(self.dataset_dir / "secondary_reports.sqlite") as conn:
+        with contextlib.closing(_connect_ro(self.dataset_dir / "secondary_reports.sqlite")) as conn:
             for row in conn.execute("SELECT * FROM secondary_reports"):
                 rdate = parse_date(row["reported_on"])
-                assert rdate is not None
+                if rdate is None:
+                    raise ValueError(
+                        f"Missing or invalid reported_on for secondary report {row['report_id']}"
+                    )
                 rec = SecondaryReport(
                     report_id=row["report_id"],
                     delivery_id=row["delivery_id"],
@@ -208,11 +219,14 @@ class DatasetStore:
                 self.source_dates[rec.report_id] = ("secondary_report", rec.reported_on)
 
     def _load_ad_limits(self) -> None:
-        with _connect_ro(self.dataset_dir / "ad_limits.sqlite") as conn:
+        with contextlib.closing(_connect_ro(self.dataset_dir / "ad_limits.sqlite")) as conn:
             for row in conn.execute("SELECT * FROM ad_limits"):
                 edate = parse_date(row["effective_on"])
                 rdate = parse_date(row["reported_on"])
-                assert edate is not None and rdate is not None
+                if edate is None or rdate is None:
+                    raise ValueError(
+                        f"Missing or invalid effective_on/reported_on for ad limit {row['limit_id']}"
+                    )
                 rec = AdLimitRule(
                     limit_id=row["limit_id"],
                     scope_id=row["scope_id"],
@@ -224,13 +238,16 @@ class DatasetStore:
                     reason=row["reason"],
                 )
                 self.ad_limits_by_pair.setdefault((rec.scope_id, rec.ad_id), []).append(rec)
-                self.source_dates[rec.limit_id] = ("ad_limit", rec.effective_on)
+                self.source_dates[rec.limit_id] = ("ad_limit", max(rec.effective_on, rec.reported_on))
 
     def _load_ab_tests(self) -> None:
-        with _connect_ro(self.dataset_dir / "ab_tests.sqlite") as conn:
+        with contextlib.closing(_connect_ro(self.dataset_dir / "ab_tests.sqlite")) as conn:
             for row in conn.execute("SELECT * FROM ab_tests"):
                 rdate = parse_date(row["reported_on"])
-                assert rdate is not None
+                if rdate is None:
+                    raise ValueError(
+                        f"Missing or invalid reported_on for ab_test {row['comparison_id']}"
+                    )
                 rec = ABTestArmRow(
                     comparison_id=row["comparison_id"],
                     arm_id=row["arm_id"],
@@ -247,10 +264,13 @@ class DatasetStore:
                     self.source_dates[rec.comparison_id] = ("ab_test", rec.reported_on)
 
     def _load_video_segments(self) -> None:
-        with _connect_ro(self.dataset_dir / "video_segment_metrics.sqlite") as conn:
+        with contextlib.closing(_connect_ro(self.dataset_dir / "video_segment_metrics.sqlite")) as conn:
             for row in conn.execute("SELECT * FROM video_segment_metrics"):
                 rdate = parse_date(row["reported_on"])
-                assert rdate is not None
+                if rdate is None:
+                    raise ValueError(
+                        f"Missing or invalid reported_on for video segment {row['segment_report_id']}"
+                    )
                 rec = VideoSegmentMetric(
                     segment_report_id=row["segment_report_id"],
                     delivery_id=row["delivery_id"],
@@ -265,18 +285,43 @@ class DatasetStore:
                 self.source_dates[rec.segment_report_id] = ("video_segment", rec.reported_on)
 
     def load_requests(self, csv_path: Path) -> list[RequestRecord]:
+        required_columns = {
+            "case_id",
+            "campaign_id",
+            "question",
+            "as_of",
+            "budget_usd",
+            "objective",
+            "success_event",
+            "secondary_metric",
+            "secondary_operator",
+            "secondary_limit_pct",
+        }
         requests: list[RequestRecord] = []
         with open(csv_path, encoding="utf-8-sig", newline="") as fh:
-            for row in csv.DictReader(fh):
-                as_of = parse_date(row["as_of"])
-                assert as_of is not None, f"Missing as_of for {row['case_id']}"
-                budget = parse_decimal(row["budget_usd"])
-                assert budget is not None, f"Missing budget_usd for {row['case_id']}"
-                sec_lim = parse_decimal(row["secondary_limit_pct"])
-                assert sec_lim is not None, f"Missing secondary_limit_pct for {row['case_id']}"
+            reader = csv.DictReader(fh)
+            fieldnames = set(reader.fieldnames or [])
+            missing_cols = sorted(required_columns - fieldnames)
+            if missing_cols:
+                raise ValueError(
+                    f"Requests CSV {csv_path} missing required columns: {', '.join(missing_cols)}"
+                )
+            for row_idx, row in enumerate(reader, start=2):
+                case_id = (row.get("case_id") or "").strip()
+                if not case_id:
+                    raise ValueError(f"Missing case_id at row {row_idx} in {csv_path}")
+                as_of = parse_date(row.get("as_of"))
+                if as_of is None:
+                    raise ValueError(f"Missing or invalid as_of for {case_id}")
+                budget = parse_decimal(row.get("budget_usd"))
+                if budget is None or budget < 0:
+                    raise ValueError(f"Missing or invalid budget_usd (< 0) for {case_id}")
+                sec_lim = parse_decimal(row.get("secondary_limit_pct"))
+                if sec_lim is None:
+                    raise ValueError(f"Missing or invalid secondary_limit_pct for {case_id}")
                 requests.append(
                     RequestRecord(
-                        case_id=row["case_id"],
+                        case_id=case_id,
                         campaign_id=row["campaign_id"],
                         question=row["question"],
                         as_of=as_of,
