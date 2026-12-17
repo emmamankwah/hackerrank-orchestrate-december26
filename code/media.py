@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -16,25 +17,35 @@ from schemas import RequestRecord
 
 
 MAX_IMAGE_EDGE = 1280
-_VISION_CACHE: dict[str, Any] | None = None
+_VISION_CACHE_LOCK = threading.Lock()
+_VISION_CACHES: dict[Path, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 
 
 def load_vision_cache(cache_path: Path | None = None) -> dict[str, Any]:
-    global _VISION_CACHE
-    if cache_path is None and _VISION_CACHE is not None:
-        return _VISION_CACHE
-    path = cache_path or (find_repo_root() / "challenge-artifacts" / "creative_vision_cache.json")
-    data: dict[str, Any] = {}
-    if path.is_file():
+    path = (
+        cache_path.resolve()
+        if cache_path is not None
+        else (find_repo_root() / "challenge-artifacts" / "creative_vision_cache.json").resolve()
+    )
+    with _VISION_CACHE_LOCK:
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("assets"), dict):
-                data = loaded["assets"]
-        except json.JSONDecodeError:
-            data = {}
-    if cache_path is None:
-        _VISION_CACHE = data
-    return data
+            st = path.stat()
+            stamp: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        cached = _VISION_CACHES.get(path)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        data: dict[str, Any] = {}
+        if stamp is not None:
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("assets"), dict):
+                    data = loaded["assets"]
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                data = {}
+        _VISION_CACHES[path] = (stamp, data)
+        return data
 
 
 def _file_sha256(path: Path) -> str:
@@ -126,21 +137,28 @@ def _frame_targets(
     from datetime import date
 
     cutoff = date.fromisoformat(as_of)
-    segments = []
-    for delivery_id, rows in store.video_segments_by_delivery.items():
-        delivery = store.deliveries_by_id.get(delivery_id)
-        if not delivery or delivery.ad_id != ad_id or delivery.delivery_date > cutoff:
-            continue
-        if case_scope_ids is not None and delivery.scope_id not in case_scope_ids:
-            continue
-        for row in rows:
-            if row.reported_on <= cutoff:
-                retention = (
-                    row.playbacks_at_end / row.playbacks_at_start
-                    if row.playbacks_at_start
-                    else 0.0
-                )
-                segments.append((row, retention))
+
+    def _collect_segments(scope_filter: set[str] | None) -> list[tuple[Any, float]]:
+        collected = []
+        for delivery_id, rows in store.video_segments_by_delivery.items():
+            delivery = store.deliveries_by_id.get(delivery_id)
+            if not delivery or delivery.ad_id != ad_id or delivery.delivery_date > cutoff:
+                continue
+            if scope_filter is not None and delivery.scope_id not in scope_filter:
+                continue
+            for row in rows:
+                if row.reported_on <= cutoff:
+                    retention = (
+                        row.playbacks_at_end / row.playbacks_at_start
+                        if row.playbacks_at_start
+                        else 0.0
+                    )
+                    collected.append((row, retention))
+        return collected
+
+    segments = _collect_segments(case_scope_ids)
+    if not segments and case_scope_ids is not None:
+        segments = _collect_segments(None)
 
     chosen: list[tuple[int, str | None]] = []
     seen: set[int] = set()
@@ -181,6 +199,7 @@ def inspect_creative_media(
     request: RequestRecord,
     ad_id: str,
     include_images: bool = True,
+    vision_cache_path: Path | None = None,
 ) -> dict[str, Any]:
     """Return copy, actual image content, VLM visual analysis, and auditable video frames for an ad."""
     ad = store.ads_by_id.get(ad_id)
@@ -192,7 +211,7 @@ def inspect_creative_media(
             "frames": [],
         }
 
-    vision_cache = load_vision_cache()
+    vision_cache = load_vision_cache(vision_cache_path)
     source_ids = [ad_id]
     text_lines = [
         f"Ad ID: {ad.ad_id}",
@@ -314,6 +333,23 @@ def inspect_creative_media(
                 )
                 if segment_id:
                     source_ids.append(segment_id)
+                    segment = next(
+                        (
+                            item
+                            for rows in store.video_segments_by_delivery.values()
+                            for item in rows
+                            if item.segment_report_id == segment_id
+                        ),
+                        None,
+                    )
+                    if segment:
+                        text_lines.append(
+                            f"Engagement window {segment.segment_report_id}: "
+                            f"{format_ms_range(segment.segment_start_ms, segment.segment_end_ms)}; "
+                            f"{segment.playbacks_at_end}/{segment.playbacks_at_start} "
+                            "viewers remained at the end; "
+                            f"CTA clicks={segment.cta_clicks}."
+                        )
             text_lines.extend(_format_vision_analysis(cached_entry, raw_path))
             continue
 

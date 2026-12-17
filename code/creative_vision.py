@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,26 @@ from loaders import DEFAULT_DATASET_DIR, DatasetStore, find_repo_root
 
 ROOT = find_repo_root()
 DEFAULT_CACHE_PATH = ROOT / "challenge-artifacts" / "creative_vision_cache.json"
+SUPPORTED_MEDIA_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".mp4"}
+
+
+def _detect_codex_model() -> str:
+    cfg = Path.home() / ".codex" / "config.toml"
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r'^\s*model\s*=\s*"([^"]+)"', line)
+            if m:
+                return m.group(1)
+    return "gpt-6-luna"
+
+
+def _redact_secrets(text: str) -> str:
+    redacted = text
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"):
+        val = os.environ.get(var)
+        if val:
+            redacted = redacted.replace(val, "[redacted]")
+    return redacted
 
 IMAGE_SCHEMA = {
     "type": "object",
@@ -228,21 +249,39 @@ def _run_codex_vision(
         cmd.extend(["-m", model])
     cmd.append("-")
 
-    proc = subprocess.run(
-        cmd,
-        input=prompt,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        timeout=120,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"codex vision failed rc={proc.returncode}: {proc.stderr[:400]}"
-        )
+    proc = None
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=prompt,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=120,
+            )
+            if proc.returncode == 0:
+                break
+            err_detail = _redact_secrets((proc.stderr or "")[:400])
+            last_exc = RuntimeError(
+                f"codex vision failed rc={proc.returncode}: {err_detail}"
+            )
+        except subprocess.TimeoutExpired:
+            last_exc = RuntimeError("codex vision timed out after 120s")
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))
+
+    if proc is None or proc.returncode != 0:
+        raise last_exc or RuntimeError("codex vision failed")
 
     final_text = ""
-    usage: dict[str, Any] = {}
+    usage = {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+    }
     for line in proc.stdout.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -256,16 +295,17 @@ def _run_codex_vision(
             if item.get("type") == "agent_message" and item.get("text"):
                 final_text = str(item["text"])
         elif event.get("type") == "turn.completed":
-            usage = event.get("usage") or {}
+            raw_usage = event.get("usage") or {}
+            usage["input_tokens"] += int(raw_usage.get("input_tokens") or 0)
+            usage["cached_input_tokens"] += int(raw_usage.get("cached_input_tokens") or 0)
+            usage["output_tokens"] += int(raw_usage.get("output_tokens") or 0)
 
     if not final_text:
-        raise RuntimeError(f"codex vision returned no agent_message: {proc.stdout[:300]}")
+        raise RuntimeError(
+            f"codex vision returned no agent_message: {_redact_secrets((proc.stdout or '')[:300])}"
+        )
     parsed = json.loads(final_text)
-    return parsed, {
-        "input_tokens": int(usage.get("input_tokens", 0)),
-        "cached_input_tokens": int(usage.get("cached_input_tokens", 0)),
-        "output_tokens": int(usage.get("output_tokens", 0)),
-    }
+    return parsed, usage
 
 
 def _collect_media_tasks(store: DatasetStore) -> list[dict[str, Any]]:
@@ -299,16 +339,21 @@ def _collect_media_tasks(store: DatasetStore) -> list[dict[str, Any]]:
                     )
 
     tasks = []
+    root = store.dataset_dir.resolve()
     for rel_path in sorted(media_ads):
-        full_path = (store.dataset_dir / rel_path).resolve()
-        if not full_path.is_file():
+        candidate = (store.dataset_dir / rel_path).resolve()
+        if candidate != root and root not in candidate.parents:
+            continue
+        if not candidate.is_file():
+            continue
+        if candidate.suffix.lower() not in SUPPORTED_MEDIA_EXTENSIONS:
             continue
         tasks.append(
             {
                 "media_path": rel_path,
-                "full_path": full_path,
-                "sha256": file_sha256(full_path),
-                "is_video": full_path.suffix.lower() == ".mp4",
+                "full_path": candidate,
+                "sha256": file_sha256(candidate),
+                "is_video": candidate.suffix.lower() == ".mp4",
                 "brands": sorted(media_brands.get(rel_path, set())),
                 "ad_ids": sorted(set(media_ads[rel_path])),
                 "segment_ranges_ms": sorted(set(media_segments.get(rel_path, []))),
@@ -356,7 +401,8 @@ def inspect_single_media(
 
     duration_s, (w, h) = _video_duration_and_size(full_path)
     timestamps_ms = _sample_timestamps_ms(duration_s, task["segment_ranges_ms"])
-    sheet_path = tmp_dir / f"{task['sha256'][:16]}_sheet.jpg"
+    rel_digest = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:16]
+    sheet_path = tmp_dir / f"{rel_digest}_{task['sha256'][:8]}_sheet.jpg"
     frame_meta = _make_contact_sheet(full_path, timestamps_ms, sheet_path)
     seg_note = ""
     if task["segment_ranges_ms"]:
@@ -400,13 +446,19 @@ def build_vision_cache(
     store = DatasetStore(dataset_dir)
     tasks = _collect_media_tasks(store)
 
-    existing: dict[str, Any] = {"model": model or "gpt-6-luna", "provider": "codex-cli", "assets": {}, "usage": {"calls": 0, "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}}
+    resolved_model = model or _detect_codex_model()
+    existing: dict[str, Any] = {
+        "model": resolved_model,
+        "provider": "codex-cli",
+        "assets": {},
+        "usage": {"calls": 0, "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0},
+    }
     if cache_path.is_file():
         try:
             loaded = json.loads(cache_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and isinstance(loaded.get("assets"), dict):
                 existing = loaded
-        except json.JSONDecodeError:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
 
     assets: dict[str, Any] = existing.get("assets", {})
@@ -439,7 +491,7 @@ def build_vision_cache(
         total_out = sum(int((a.get("usage") or {}).get("output_tokens", 0)) for a in assets.values())
         payload = {
             "provider": "codex-cli",
-            "model": model or "gpt-6-luna",
+            "model": resolved_model,
             "usage": {
                 "calls": total_calls,
                 "input_tokens": total_in,
@@ -449,11 +501,24 @@ def build_vision_cache(
             "assets": dict(sorted(assets.items())),
         }
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=cache_path.parent,
+                prefix=".vision_cache_",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            os.replace(tmp_path, cache_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
     done = 0
     errors: list[tuple[str, str]] = []
