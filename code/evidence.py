@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import re
 from typing import Any, Optional
 
 from loaders import DatasetStore
@@ -35,6 +36,37 @@ def format_ms_range(start_ms: int, end_ms: int) -> str:
     return f"{_fmt(start_ms)}-{_fmt(end_ms)}"
 
 
+def _parse_signed_contribution_usd(
+    req: RequestRecord, limit_rule: Optional[AdLimitRule], ad_id: str
+) -> Optional[Decimal]:
+    """Extract signed per-outcome contribution when outcome_value_usd is omitted in CSV."""
+    if req.outcome_value_usd is not None:
+        return req.outcome_value_usd
+    if limit_rule and limit_rule.reason:
+        m = re.search(
+            r"contribution\s+is\s+\$([0-9][0-9,]*(?:\.[0-9]+)?)",
+            limit_rule.reason,
+            re.IGNORECASE,
+        )
+        if m:
+            try:
+                return Decimal(m.group(1).replace(",", ""))
+            except InvalidOperation:
+                pass
+    q = req.question or ""
+    m = re.search(
+        rf"\$([0-9][0-9,]*(?:\.[0-9]+)?)[^$;.]{{0,90}}?\b{re.escape(ad_id)}\b",
+        q,
+    ) or re.search(
+        rf"\b{re.escape(ad_id)}\b[^$;.]{{0,90}}?\$([0-9][0-9,]*(?:\.[0-9]+)?)",
+        q,
+    )
+    if m:
+        try:
+            return Decimal(m.group(1).replace(",", ""))
+        except InvalidOperation:
+            pass
+    return None
 def get_effective_ad_limit(
     store: DatasetStore, scope_id: str, ad_id: str, as_of: date
 ) -> Optional[AdLimitRule]:
@@ -48,18 +80,35 @@ def get_effective_ad_limit(
     return applicable[-1]
 
 
+def get_latest_outcome_state(
+    store: DatasetStore, delivery_id: str, event: str, as_of: date
+) -> tuple[Optional[OutcomeReport], Optional[OutcomeReport]]:
+    """Return (latest_settled, latest_pending) for (delivery_id, event) on or before as_of."""
+    settled: Optional[OutcomeReport] = None
+    pending: Optional[OutcomeReport] = None
+    for r in store.outcomes_by_delivery.get(delivery_id, []):
+        if r.event != event or r.reported_on > as_of:
+            continue
+        if r.count is not None:
+            if settled is None or (r.reported_on, r.report_id) >= (
+                settled.reported_on,
+                settled.report_id,
+            ):
+                settled = r
+        elif r.settles_on is not None and r.settles_on > as_of:
+            if pending is None or (r.reported_on, r.report_id) >= (
+                pending.reported_on,
+                pending.report_id,
+            ):
+                pending = r
+    return settled, pending
+
+
 def get_latest_outcome(
     store: DatasetStore, delivery_id: str, event: str, as_of: date
 ) -> Optional[OutcomeReport]:
-    rows = [
-        r
-        for r in store.outcomes_by_delivery.get(delivery_id, [])
-        if r.event == event and r.reported_on <= as_of
-    ]
-    if not rows:
-        return None
-    rows.sort(key=lambda r: (r.reported_on, r.report_id))
-    return rows[-1]
+    settled, pending = get_latest_outcome_state(store, delivery_id, event, as_of)
+    return settled or pending
 
 
 def get_all_latest_outcomes(
@@ -77,18 +126,35 @@ def get_all_latest_outcomes(
     return list(by_event.values())
 
 
+def get_latest_secondary_state(
+    store: DatasetStore, delivery_id: str, metric: str, as_of: date
+) -> tuple[Optional[SecondaryReport], Optional[SecondaryReport]]:
+    """Return (latest_settled, latest_pending) for (delivery_id, metric) on or before as_of."""
+    settled: Optional[SecondaryReport] = None
+    pending: Optional[SecondaryReport] = None
+    for r in store.secondary_by_delivery.get(delivery_id, []):
+        if r.metric != metric or r.reported_on > as_of:
+            continue
+        if r.numerator is not None and r.denominator is not None:
+            if settled is None or (r.reported_on, r.report_id) >= (
+                settled.reported_on,
+                settled.report_id,
+            ):
+                settled = r
+        elif r.settles_on is not None and r.settles_on > as_of:
+            if pending is None or (r.reported_on, r.report_id) >= (
+                pending.reported_on,
+                pending.report_id,
+            ):
+                pending = r
+    return settled, pending
+
+
 def get_latest_secondary(
     store: DatasetStore, delivery_id: str, metric: str, as_of: date
 ) -> Optional[SecondaryReport]:
-    rows = [
-        r
-        for r in store.secondary_by_delivery.get(delivery_id, [])
-        if r.metric == metric and r.reported_on <= as_of
-    ]
-    if not rows:
-        return None
-    rows.sort(key=lambda r: (r.reported_on, r.report_id))
-    return rows[-1]
+    settled, pending = get_latest_secondary_state(store, delivery_id, metric, as_of)
+    return settled or pending
 
 
 def compute_pair_metrics(
@@ -121,51 +187,93 @@ def compute_pair_metrics(
         all_out = get_all_latest_outcomes(store, d.delivery_id, req.as_of)
         d_funnel: dict[str, Any] = {}
         d_outcome_obj: Optional[dict[str, Any]] = None
+
+        settled_out, pending_out = get_latest_outcome_state(
+            store, d.delivery_id, req.success_event, req.as_of
+        )
+        if settled_out is not None:
+            outcome_report_ids.append(settled_out.report_id)
+            outcomes_sum += settled_out.count  # type: ignore[operator]
+            outcomes_settled_count += 1
+            d_outcome_obj = {
+                "report_id": settled_out.report_id,
+                "count": settled_out.count,
+                "reported_on": settled_out.reported_on.isoformat(),
+                "settles_on": settled_out.settles_on.isoformat() if settled_out.settles_on else None,
+                "measurement_definition": settled_out.measurement_definition,
+            }
+        if pending_out is not None:
+            if pending_out.report_id not in outcome_report_ids:
+                outcome_report_ids.append(pending_out.report_id)
+            if pending_out.settles_on is not None:
+                outcomes_pending_dates.append(pending_out.settles_on.isoformat())
+            if d_outcome_obj is None:
+                d_outcome_obj = {
+                    "report_id": pending_out.report_id,
+                    "count": None,
+                    "reported_on": pending_out.reported_on.isoformat(),
+                    "settles_on": pending_out.settles_on.isoformat() if pending_out.settles_on else None,
+                    "measurement_definition": pending_out.measurement_definition,
+                }
+            else:
+                d_outcome_obj["pending_report_id"] = pending_out.report_id
+                d_outcome_obj["pending_settles_on"] = (
+                    pending_out.settles_on.isoformat() if pending_out.settles_on else None
+                )
+
         for o in all_out:
             if o.event == req.success_event:
-                outcome_report_ids.append(o.report_id)
-                d_outcome_obj = {
-                    "report_id": o.report_id,
-                    "count": o.count,
-                    "reported_on": o.reported_on.isoformat(),
-                    "settles_on": o.settles_on.isoformat() if o.settles_on else None,
-                    "measurement_definition": o.measurement_definition,
-                }
-                if o.count is not None:
-                    outcomes_sum += o.count
-                    outcomes_settled_count += 1
-                elif o.settles_on is not None:
-                    outcomes_pending_dates.append(o.settles_on.isoformat())
-            else:
-                if o.count is not None:
-                    funnel_events[o.event] = funnel_events.get(o.event, 0) + o.count
-                d_funnel[o.event] = {
-                    "report_id": o.report_id,
-                    "stage": o.stage,
-                    "count": o.count,
-                    "reported_on": o.reported_on.isoformat(),
-                    "settles_on": o.settles_on.isoformat() if o.settles_on else None,
-                }
-
-        sec = get_latest_secondary(store, d.delivery_id, req.secondary_metric, req.as_of)
-        d_sec_obj: Optional[dict[str, Any]] = None
-        if sec is not None:
-            sec_report_ids.append(sec.report_id)
-            sec_window_days = sec.window_days
-            d_sec_obj = {
-                "report_id": sec.report_id,
-                "numerator": sec.numerator,
-                "denominator": sec.denominator,
-                "window_days": sec.window_days,
-                "reported_on": sec.reported_on.isoformat(),
-                "settles_on": sec.settles_on.isoformat() if sec.settles_on else None,
+                continue
+            if o.count is not None:
+                funnel_events[o.event] = funnel_events.get(o.event, 0) + o.count
+            d_funnel[o.event] = {
+                "report_id": o.report_id,
+                "stage": o.stage,
+                "count": o.count,
+                "reported_on": o.reported_on.isoformat(),
+                "settles_on": o.settles_on.isoformat() if o.settles_on else None,
+                "measurement_definition": o.measurement_definition,
             }
-            if sec.numerator is not None and sec.denominator is not None:
-                sec_num += sec.numerator
-                sec_den += sec.denominator
-                sec_settled_count += 1
-            elif sec.settles_on is not None:
-                sec_pending_dates.append(sec.settles_on.isoformat())
+
+        settled_sec, pending_sec = get_latest_secondary_state(
+            store, d.delivery_id, req.secondary_metric, req.as_of
+        )
+        d_sec_obj: Optional[dict[str, Any]] = None
+        if settled_sec is not None:
+            sec_report_ids.append(settled_sec.report_id)
+            sec_window_days = settled_sec.window_days
+            sec_num += settled_sec.numerator  # type: ignore[operator]
+            sec_den += settled_sec.denominator  # type: ignore[operator]
+            sec_settled_count += 1
+            d_sec_obj = {
+                "report_id": settled_sec.report_id,
+                "numerator": settled_sec.numerator,
+                "denominator": settled_sec.denominator,
+                "window_days": settled_sec.window_days,
+                "reported_on": settled_sec.reported_on.isoformat(),
+                "settles_on": settled_sec.settles_on.isoformat() if settled_sec.settles_on else None,
+            }
+        if pending_sec is not None:
+            if pending_sec.report_id not in sec_report_ids:
+                sec_report_ids.append(pending_sec.report_id)
+            if sec_window_days is None:
+                sec_window_days = pending_sec.window_days
+            if pending_sec.settles_on is not None:
+                sec_pending_dates.append(pending_sec.settles_on.isoformat())
+            if d_sec_obj is None:
+                d_sec_obj = {
+                    "report_id": pending_sec.report_id,
+                    "numerator": None,
+                    "denominator": None,
+                    "window_days": pending_sec.window_days,
+                    "reported_on": pending_sec.reported_on.isoformat(),
+                    "settles_on": pending_sec.settles_on.isoformat() if pending_sec.settles_on else None,
+                }
+            else:
+                d_sec_obj["pending_report_id"] = pending_sec.report_id
+                d_sec_obj["pending_settles_on"] = (
+                    pending_sec.settles_on.isoformat() if pending_sec.settles_on else None
+                )
 
         delivery_details.append(
             {
@@ -182,9 +290,12 @@ def compute_pair_metrics(
             }
         )
 
+    limit_rule = get_effective_ad_limit(store, scope.scope_id, ad_id, req.as_of)
+
     # Primary metric
     primary_value: Optional[float] = None
     primary_unit = "USD" if req.objective in ("cost_per_outcome", "net_value") else "count"
+    effective_outcome_value = _parse_signed_contribution_usd(req, limit_rule, ad_id)
     if not deliveries:
         primary_status = "unavailable"
     elif outcomes_settled_count > 0:
@@ -197,10 +308,10 @@ def compute_pair_metrics(
         elif req.objective == "max_confirmed_outcomes":
             primary_value = int(outcomes_sum)
         elif req.objective == "net_value":
-            if req.outcome_value_usd is not None:
+            if effective_outcome_value is not None:
                 net_val = (
                     Decimal(outcomes_sum)
-                    * (req.outcome_value_usd - req.incentive_cost_usd)
+                    * (effective_outcome_value - req.incentive_cost_usd)
                     - total_spend
                 )
                 primary_value = _round2(net_val)
@@ -230,8 +341,6 @@ def compute_pair_metrics(
         sec_status = "pending"
     else:
         sec_status = "unavailable"
-
-    limit_rule = get_effective_ad_limit(store, scope.scope_id, ad_id, req.as_of)
 
     return {
         "ad_variant_id": ad_id,
@@ -393,11 +502,64 @@ def build_case_performance(
                 pm["brand"] = ad.brand
                 peer_benchmarks.append(pm)
 
+    referenced_deliveries: list[dict[str, Any]] = []
+    import re
+    seen_ref_dids: set[str] = set()
+    for did in re.findall(r"\bdelivery_\d+\b", req.question or ""):
+        if did in seen_ref_dids:
+            continue
+        seen_ref_dids.add(did)
+        d = store.deliveries_by_id.get(did)
+        if not d or d.delivery_date > req.as_of:
+            continue
+        sc = store.scopes_by_id.get(d.scope_id)
+        if sc is None:
+            continue
+        pm = compute_pair_metrics(store, req, sc, d.ad_id, [d])
+        ad_rec = store.ads_by_id.get(d.ad_id)
+        pm["delivery_id"] = did
+        pm["belongs_to_case"] = sc.case_id == req.case_id
+        pm["ad_source"] = ad_rec.ad_source if ad_rec else "unknown"
+        pm["brand"] = ad_rec.brand if ad_rec else ""
+        # Also include ALL cutoff outcome/secondary reports for this delivery (even if event/metric differs!)
+        all_outcomes = [
+            {
+                "report_id": o.report_id,
+                "event": o.event,
+                "stage": o.stage,
+                "count": o.count,
+                "reported_on": o.reported_on.isoformat(),
+                "settles_on": o.settles_on.isoformat() if o.settles_on else None,
+                "measurement_definition": o.measurement_definition,
+            }
+            for o in store.outcomes_by_delivery.get(did, [])
+            if o.reported_on <= req.as_of
+        ]
+        all_secondary = [
+            {
+                "report_id": s.report_id,
+                "metric": s.metric,
+                "numerator": s.numerator,
+                "denominator": s.denominator,
+                "window_days": s.window_days,
+                "reported_on": s.reported_on.isoformat(),
+                "settles_on": s.settles_on.isoformat() if s.settles_on else None,
+            }
+            for s in store.secondary_by_delivery.get(did, [])
+            if s.reported_on <= req.as_of
+        ]
+        pm["all_cutoff_outcomes"] = all_outcomes
+        pm["all_cutoff_secondary"] = all_secondary
+        pm["source_ids"]["all_outcome_report_ids"] = [o["report_id"] for o in all_outcomes]
+        pm["source_ids"]["all_secondary_report_ids"] = [s["report_id"] for s in all_secondary]
+        referenced_deliveries.append(pm)
+
     return {
         "case_id": req.case_id,
         "as_of": req.as_of.isoformat(),
         "pairs": pair_metrics,
         "peer_benchmarks": peer_benchmarks,
+        "referenced_deliveries": referenced_deliveries,
     }
 
 
@@ -418,13 +580,8 @@ def build_case_ab_tests(store: DatasetStore, req: RequestRecord) -> dict[str, An
         for row in store.ab_tests_by_delivery.get(did, []):
             matching_cids.add(row.comparison_id)
 
-    if not matching_cids:
-        # Check campaign ads in case any AB test uses same campaign ads with delivery <= as_of
-        for cid, rows in store.ab_tests_by_id.items():
-            for row in rows:
-                d = store.deliveries_by_id.get(row.delivery_id)
-                if d and d.ad_id in campaign_ad_ids and d.delivery_date <= req.as_of:
-                    matching_cids.add(cid)
+    # Do NOT pull unrelated AB tests from other cases just because they share a campaign_id.
+    # Only include AB tests whose deliveries belong to this case's scopes.
 
     comparisons: list[dict[str, Any]] = []
     for cid in sorted(matching_cids):
