@@ -16,6 +16,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from independent_review import pdate, safe_trace_path, to_decimal
 
+
+def _configure_csv_field_limit():
+    limit = min(sys.maxsize, 2**31 - 1)
+    while limit >= 64 * 1024 * 1024:
+        try:
+            csv.field_size_limit(limit)
+            return
+        except OverflowError:
+            limit //= 10
+
+
+_configure_csv_field_limit()
+
 ROOT = next(
     (
         candidate
@@ -50,7 +63,7 @@ def load_rows(path):
 def parse_list(row, col, issues, case_id):
     try:
         value = json.loads(row.get(col) or "[]")
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, TypeError) as exc:
         issues.append(("FAIL", "json_parse", f"{col}: {exc}"))
         return []
     if not isinstance(value, list):
@@ -315,13 +328,24 @@ def audit_case(case_id, request, row, trace, issues):
 
 
 def run(args):
-    requests = load_rows(args.requests)
-    rows = load_rows(args.output)
     trace_dir = Path(args.traces)
     issues = []
     summary = {"cases": 0, "fails": 0, "warns": 0, "missing_traces": 0}
+    requests = {}
+    rows = {}
+    csv_ok = True
+    try:
+        requests = load_rows(args.requests)
+    except (UnicodeDecodeError, csv.Error, OSError) as exc:
+        csv_ok = False
+        issues.append(("FAIL", "csv_error", "", f"failed to read requests CSV: {exc}"))
+    try:
+        rows = load_rows(args.output)
+    except (UnicodeDecodeError, csv.Error, OSError) as exc:
+        csv_ok = False
+        issues.append(("FAIL", "csv_error", "", f"failed to read output CSV: {exc}"))
 
-    cases = set(rows) if args.skip_missing else set(requests)
+    cases = (set(rows) if args.skip_missing else set(requests)) if csv_ok else set()
     for case_id in sorted(cases):
         if case_id not in requests:
             issues.append(("FAIL", "unknown_case", case_id, "output case not in requests"))

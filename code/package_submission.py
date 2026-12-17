@@ -5,9 +5,23 @@ from __future__ import annotations
 import csv
 import json
 import shutil
+import sys
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
+
+
+def _raise_csv_field_size_limit() -> None:
+    limit = min(sys.maxsize, 2**31 - 1)
+    while limit >= 1024 * 1024:
+        try:
+            csv.field_size_limit(limit)
+            return
+        except OverflowError:
+            limit //= 10
+
+
+_raise_csv_field_size_limit()
 
 
 def find_root() -> Path:

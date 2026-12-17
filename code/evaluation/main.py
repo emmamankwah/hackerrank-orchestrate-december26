@@ -19,6 +19,19 @@ EVALUATION_DIR = Path(__file__).resolve().parent
 DATASET = ROOT / "dataset"
 
 
+def _raise_csv_field_size_limit() -> None:
+    limit = min(sys.maxsize, 2**31 - 1)
+    while limit >= 1024 * 1024:
+        try:
+            csv.field_size_limit(limit)
+            return
+        except OverflowError:
+            limit //= 10
+
+
+_raise_csv_field_size_limit()
+
+
 for candidate in [Path(__file__).resolve().parent, *Path(__file__).resolve().parents]:
     if (candidate / "dataset" / "marketing_requests.csv").is_file():
         ROOT = candidate
@@ -95,8 +108,31 @@ def make_report(
     scratch_dir: Path,
     dataset_dir: Path = DATASET,
 ) -> tuple[dict[str, Any], str]:
-    request_header, requests, _ = read_csv(requests_path)
-    output_header, output, output_duplicates = read_csv(output_path)
+    global_issues: list[dict[str, str]] = []
+    requests: dict[str, dict[str, str]] = {}
+    output_header: list[str] = []
+    output: dict[str, dict[str, str]] = {}
+    output_duplicates: list[str] = []
+    try:
+        _, requests, _ = read_csv(requests_path)
+    except (UnicodeDecodeError, csv.Error, OSError) as exc:
+        global_issues.append(
+            {
+                "level": "FAIL",
+                "code": "requests_csv_error",
+                "message": f"Failed to read requests CSV: {type(exc).__name__}: {exc}",
+            }
+        )
+    try:
+        output_header, output, output_duplicates = read_csv(output_path)
+    except (UnicodeDecodeError, csv.Error, OSError) as exc:
+        global_issues.append(
+            {
+                "level": "FAIL",
+                "code": "output_csv_error",
+                "message": f"Failed to read output CSV: {type(exc).__name__}: {exc}",
+            }
+        )
     expected_header = [
         "case_id",
         "allocations_json",
@@ -107,7 +143,6 @@ def make_report(
         "evidence_refs_json",
         "rationale",
     ]
-    global_issues: list[dict[str, str]] = []
     if output_header != expected_header:
         global_issues.append(
             {

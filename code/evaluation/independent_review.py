@@ -12,12 +12,43 @@ Usage:
 import argparse
 import csv
 import json
+import os
 import re
 import sqlite3
 import sys
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+
+def _configure_csv_field_limit():
+    limit = min(sys.maxsize, 2**31 - 1)
+    while limit >= 64 * 1024 * 1024:
+        try:
+            csv.field_size_limit(limit)
+            return
+        except OverflowError:
+            limit //= 10
+
+
+_configure_csv_field_limit()
+
+VALID_METRIC_STATUSES = {
+    "confirmed",
+    "pending",
+    "unavailable",
+    "partial_window",
+    "projected",
+}
+_SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 ROOT = next(
     (
@@ -69,7 +100,7 @@ def pdate(value):
 
 
 def to_decimal(value):
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     text = str(value).strip().replace(",", "")
     if text == "":
@@ -81,19 +112,26 @@ def to_decimal(value):
     return result if result.is_finite() else None
 
 
+def _norm_abs_path(path):
+    text = os.path.abspath(str(path))
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+    return os.path.normcase(text)
+
+
 def safe_trace_path(trace_dir, case_id):
     if (
-        not case_id
-        or case_id in (".", "..")
-        or "/" in case_id
-        or "\\" in case_id
+        not isinstance(case_id, str)
+        or not (1 <= len(case_id) <= 128)
+        or not _SAFE_CASE_ID_RE.fullmatch(case_id)
         or ".." in case_id
-        or Path(case_id).name != case_id
+        or case_id.endswith((".", " "))
+        or case_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
     ):
         return None
-    root = Path(trace_dir).resolve()
-    candidate = (root / f"{case_id}.json").resolve()
-    if candidate.parent != root:
+    root = Path(os.path.abspath(str(trace_dir)))
+    candidate = root / f"{case_id}.json"
+    if _norm_abs_path(candidate.parent) != _norm_abs_path(root):
         return None
     return candidate
 
@@ -120,8 +158,11 @@ class Data:
         self.deliveries = {}
         self.deliveries_by_pair = {}
         self.outcomes = {}
+        self.outcomes_by_id = {}
         self.secondary = {}
+        self.secondary_by_id = {}
         self.limits = {}
+        self.limits_by_id = {}
         self.ab = {}
         self.segments = {}
 
@@ -167,6 +208,7 @@ class Data:
         try:
             for row in table(conn, "select * from outcome_reports"):
                 self.outcomes.setdefault(row["delivery_id"], []).append(row)
+                self.outcomes_by_id[row["report_id"]] = row
         finally:
             conn.close()
 
@@ -174,6 +216,7 @@ class Data:
         try:
             for row in table(conn, "select * from secondary_reports"):
                 self.secondary.setdefault(row["delivery_id"], []).append(row)
+                self.secondary_by_id[row["report_id"]] = row
         finally:
             conn.close()
 
@@ -181,6 +224,7 @@ class Data:
         try:
             for row in table(conn, "select * from ad_limits"):
                 self.limits.setdefault((row["scope_id"], row["ad_id"]), []).append(row)
+                self.limits_by_id[row["limit_id"]] = row
         finally:
             conn.close()
 
@@ -318,12 +362,18 @@ class CaseChecker:
 
         payload = {}
         for col in JSON_COLS:
+            if col not in row or row.get(col) is None:
+                fail("missing_column", f"{col} is missing")
+                payload[col] = []
+                continue
+            parsed_ok = False
+            value = None
             try:
                 value = json.loads(row[col])
+                parsed_ok = True
             except (json.JSONDecodeError, TypeError) as exc:
                 fail("json_parse", f"{col} is not valid JSON: {exc}")
-                value = None
-            if value is not None and not isinstance(value, list):
+            if parsed_ok and not isinstance(value, list):
                 fail("json_type", f"{col} must be an array")
                 value = None
             if isinstance(value, list) and any(not isinstance(i, dict) for i in value):
@@ -473,11 +523,25 @@ class CaseChecker:
                 fail("dm_shape", f"decision metric missing primary/secondary object: {entry}")
                 continue
             dm_pairs.add((ad_id, scope_id))
+            if primary.get("name") != request.get("objective"):
+                fail("dm_primary_name", f"{ad_id}/{scope_id} primary {primary.get('name')} != {request.get('objective')}")
+            if primary.get("status") not in VALID_METRIC_STATUSES:
+                fail("dm_primary_status", f"{ad_id}/{scope_id} invalid primary status {primary.get('status')}")
+            if isinstance(primary.get("value"), bool):
+                fail("primary_value", f"{ad_id}/{scope_id} primary value must not be boolean")
             if secondary.get("name") != req_secondary:
                 fail("dm_secondary_name", f"{ad_id}/{scope_id} secondary {secondary.get('name')} != {req_secondary}")
+            if secondary.get("unit") != "percent":
+                fail("dm_secondary_unit", f"{ad_id}/{scope_id} secondary unit {secondary.get('unit')} != percent")
+            if secondary.get("status") not in VALID_METRIC_STATUSES:
+                fail("dm_secondary_status", f"{ad_id}/{scope_id} invalid secondary status {secondary.get('status')}")
+            if isinstance(secondary.get("value"), bool):
+                fail("secondary_value", f"{ad_id}/{scope_id} secondary value must not be boolean")
             if secondary.get("operator") != req_operator:
                 fail("dm_secondary_operator", f"{ad_id}/{scope_id} operator {secondary.get('operator')} != {req_operator}")
-            if req_limit is not None and to_decimal(secondary.get("limit")) != req_limit:
+            if isinstance(secondary.get("limit"), bool):
+                fail("dm_secondary_limit", f"{ad_id}/{scope_id} limit must not be boolean")
+            elif req_limit is not None and to_decimal(secondary.get("limit")) != req_limit:
                 fail("dm_secondary_limit", f"{ad_id}/{scope_id} limit {secondary.get('limit')} != {req_limit}")
             self.check_secondary(
                 request,
@@ -498,8 +562,8 @@ class CaseChecker:
         self.check_creative(payload, fail, warn)
         self.check_evidence(payload, as_of, fail, warn)
 
-        rationale = (row.get("rationale") or "").strip()
-        if not rationale:
+        rationale = row.get("rationale")
+        if not isinstance(rationale, str) or not rationale.strip():
             fail("rationale", "rationale is empty")
 
         return issues
@@ -686,9 +750,22 @@ class CaseChecker:
             arms = entry.get("arms")
             if not isinstance(arms, list) or len(arms) < 2:
                 fail("cmp_arms", f"comparison needs >=2 arms: {entry}")
+            else:
+                for arm in arms:
+                    if not isinstance(arm, str) or not arm.strip():
+                        fail("cmp_arm_type", f"comparison arm must be a non-empty string: {arm!r}")
             for key in ("varied", "held_fixed"):
                 if key not in entry or not isinstance(entry[key], list):
                     warn("cmp_shape", f"comparison missing {key}: {entry}")
+                else:
+                    for val in entry[key]:
+                        if not isinstance(val, str) or not val.strip():
+                            fail("cmp_field_type", f"comparison {key} item must be a non-empty string: {val!r}")
+            raw_cost = entry.get("estimated_cost_usd")
+            if raw_cost is not None:
+                cost_dec = None if isinstance(raw_cost, bool) else to_decimal(raw_cost)
+                if cost_dec is None or cost_dec < 0:
+                    fail("cmp_cost", f"comparison estimated_cost_usd must be a finite non-negative number: {raw_cost!r}")
             if status == "analyzed":
                 cid = entry.get("comparison_id")
                 if not isinstance(cid, str) or cid not in self.data.ab:
@@ -704,13 +781,15 @@ class CaseChecker:
                     for arm in arms:
                         if not isinstance(arm, str) or arm not in valid_arms:
                             fail("cmp_arm_id", f"arm {arm} not in {cid} (valid: {sorted(valid_arms)})")
-                if not (entry.get("finding") or "").strip():
-                    fail("cmp_finding", f"analyzed comparison {cid} missing finding")
+                finding = entry.get("finding")
+                if not isinstance(finding, str) or not finding.strip():
+                    fail("cmp_finding", f"analyzed comparison {cid} missing string finding")
             elif status == "proposed":
                 if entry.get("comparison_id") is not None:
                     fail("cmp_proposed_id", "proposed comparison must have null comparison_id")
-                if not (entry.get("decision_rule") or "").strip():
-                    fail("cmp_rule", "proposed comparison missing decision_rule")
+                rule = entry.get("decision_rule")
+                if not isinstance(rule, str) or not rule.strip():
+                    fail("cmp_rule", "proposed comparison missing string decision_rule")
             else:
                 fail("cmp_status", f"comparison status must be analyzed/proposed, got {status}")
 
@@ -721,10 +800,12 @@ class CaseChecker:
             ad_id = entry.get("ad_variant_id")
             if ad_id is not None and (not isinstance(ad_id, str) or ad_id not in self.data.ads):
                 fail("creative_ad", f"unknown creative ad_variant_id {ad_id}")
-            if not (entry.get("element") or "").strip():
-                fail("creative_element", f"creative recommendation missing element: {entry}")
-            if not (entry.get("proposed_change") or "").strip():
-                fail("creative_change", f"creative recommendation missing proposed_change: {entry}")
+            element = entry.get("element")
+            if not isinstance(element, str) or not element.strip():
+                fail("creative_element", f"creative recommendation missing string element: {entry}")
+            proposed_change = entry.get("proposed_change")
+            if not isinstance(proposed_change, str) or not proposed_change.strip():
+                fail("creative_change", f"creative recommendation missing string proposed_change: {entry}")
 
     def check_evidence(self, payload, as_of, fail, warn):
         refs = payload["evidence_refs_json"]
@@ -741,7 +822,10 @@ class CaseChecker:
             if sid in seen:
                 warn("evidence_dup", f"duplicate evidence source {sid}")
             seen.add(sid)
-            if not (ref.get("detail") or "").strip():
+            detail = ref.get("detail")
+            if not isinstance(detail, str):
+                fail("evidence_detail", f"evidence {sid} detail must be a string")
+            elif not detail.strip():
                 warn("evidence_detail", f"evidence {sid} has empty detail")
             kind = self.lookup.get(sid)
             if kind is None:
@@ -751,21 +835,13 @@ class CaseChecker:
             if kind == "delivery":
                 when = pdate(self.data.deliveries[sid]["delivery_date"])
             elif kind == "outcome_report":
-                for rows in self.data.outcomes.values():
-                    for row in rows:
-                        if row["report_id"] == sid:
-                            when = pdate(row["reported_on"])
-                            break
-                    if when is not None:
-                        break
+                row = self.data.outcomes_by_id.get(sid)
+                if row is not None:
+                    when = pdate(row["reported_on"])
             elif kind == "secondary_report":
-                for rows in self.data.secondary.values():
-                    for row in rows:
-                        if row["report_id"] == sid:
-                            when = pdate(row["reported_on"])
-                            break
-                    if when is not None:
-                        break
+                row = self.data.secondary_by_id.get(sid)
+                if row is not None:
+                    when = pdate(row["reported_on"])
             elif kind == "video_segment":
                 when = pdate(self.data.segments[sid]["reported_on"])
             elif kind == "ab_test":
@@ -774,55 +850,65 @@ class CaseChecker:
                 dates = [d for d in dates if d is not None]
                 when = max(dates) if dates else None
             elif kind == "ad_limit":
-                for rows in self.data.limits.values():
-                    for row in rows:
-                        if row["limit_id"] == sid:
-                            dates = [
-                                d
-                                for d in (pdate(row["effective_on"]), pdate(row["reported_on"]))
-                                if d is not None
-                            ]
-                            when = max(dates) if dates else None
-                            break
-                    if when is not None:
-                        break
+                row = self.data.limits_by_id.get(sid)
+                if row is not None:
+                    dates = [
+                        d
+                        for d in (pdate(row["effective_on"]), pdate(row["reported_on"]))
+                        if d is not None
+                    ]
+                    when = max(dates) if dates else None
             if when is not None and as_of is not None and when > as_of:
                 fail("evidence_leak", f"evidence {sid} dated {when} after as_of {as_of}")
 
 
 def run(args):
+    report = {"requests_file": str(args.requests), "output_file": str(args.output), "issues": []}
+    requests = {}
+    try:
+        with open(args.requests, encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                if row.get("case_id"):
+                    requests[row["case_id"]] = row
+    except UnicodeDecodeError as exc:
+        report["issues"].append({"level": "FAIL", "code": "csv_decode", "message": f"requests CSV UTF-8 decode error: {exc}"})
+    except csv.Error as exc:
+        report["issues"].append({"level": "FAIL", "code": "csv_error", "message": f"requests CSV parse error: {exc}"})
+
     data = Data(dataset_dir=Path(args.dataset), requests_path=Path(args.requests))
     lookup = iter_source_lookup(data)
 
-    requests = {}
-    with open(args.requests, encoding="utf-8-sig", newline="") as fh:
-        for row in csv.DictReader(fh):
-            requests[row["case_id"]] = row
-
-    report = {"requests_file": str(args.requests), "output_file": str(args.output), "issues": []}
     rows = []
-    header = []
-    with open(args.output, encoding="utf-8-sig", newline="") as fh:
-        reader = csv.reader(fh)
-        header = next(reader, None)
-        if header is None:
-            report["issues"].append({"level": "FAIL", "code": "empty_output", "message": "output CSV is empty"})
-        else:
-            for row_num, r in enumerate(reader, start=2):
-                if not r:
-                    continue
-                if len(r) != len(header):
-                    cid = r[0] if r else ""
-                    report["issues"].append({
-                        "level": "FAIL",
-                        "code": "csv_columns",
-                        "case_id": cid,
-                        "message": f"row {row_num} has {len(r)} columns, expected {len(header)}",
-                    })
-                    continue
-                rows.append(dict(zip(header, r)))
+    header = None
+    output_read_failed = False
+    try:
+        with open(args.output, encoding="utf-8-sig", newline="") as fh:
+            reader = csv.reader(fh)
+            header = next(reader, None)
+            if header is None:
+                report["issues"].append({"level": "FAIL", "code": "empty_output", "message": "output CSV is empty"})
+            else:
+                for row_num, r in enumerate(reader, start=2):
+                    if not r:
+                        continue
+                    if len(r) != len(header):
+                        cid = r[0] if r else ""
+                        report["issues"].append({
+                            "level": "FAIL",
+                            "code": "csv_columns",
+                            "case_id": cid,
+                            "message": f"row {row_num} has {len(r)} columns, expected {len(header)}",
+                        })
+                        continue
+                    rows.append(dict(zip(header, r)))
+    except UnicodeDecodeError as exc:
+        output_read_failed = True
+        report["issues"].append({"level": "FAIL", "code": "csv_decode", "message": f"output CSV UTF-8 decode error: {exc}"})
+    except csv.Error as exc:
+        output_read_failed = True
+        report["issues"].append({"level": "FAIL", "code": "csv_error", "message": f"output CSV parse error: {exc}"})
 
-    if header is not None and header != EXPECTED_HEADER:
+    if not output_read_failed and header is not None and header != EXPECTED_HEADER:
         report["issues"].append({"level": "FAIL", "code": "header", "message": f"header mismatch: {header}"})
 
     seen = []
