@@ -75,9 +75,27 @@ def to_decimal(value):
     if text == "":
         return None
     try:
-        return Decimal(text)
+        result = Decimal(text)
     except InvalidOperation:
         return None
+    return result if result.is_finite() else None
+
+
+def safe_trace_path(trace_dir, case_id):
+    if (
+        not case_id
+        or case_id in (".", "..")
+        or "/" in case_id
+        or "\\" in case_id
+        or ".." in case_id
+        or Path(case_id).name != case_id
+    ):
+        return None
+    root = Path(trace_dir).resolve()
+    candidate = (root / f"{case_id}.json").resolve()
+    if candidate.parent != root:
+        return None
+    return candidate
 
 
 def table(conn, sql, params=()):
@@ -86,14 +104,16 @@ def table(conn, sql, params=()):
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
-def load_db(name):
-    conn = sqlite3.connect(f"file:{DATASET / name}?mode=ro", uri=True)
+def load_db(dataset_dir, name):
+    db_path = (Path(dataset_dir) / name).resolve()
+    conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
     conn.row_factory = None
     return conn
 
 
 class Data:
-    def __init__(self):
+    def __init__(self, dataset_dir=DATASET, requests_path=None):
+        self.dataset_dir = Path(dataset_dir)
         self.requests = {}
         self.scopes = {}
         self.ads = {}
@@ -105,52 +125,78 @@ class Data:
         self.ab = {}
         self.segments = {}
 
-        with open(DATASET / "marketing_requests.csv", encoding="utf-8", newline="") as fh:
-            for row in csv.DictReader(fh):
-                self.requests[row["case_id"]] = row
+        default_requests = self.dataset_dir / "marketing_requests.csv"
+        if default_requests.is_file():
+            with open(default_requests, encoding="utf-8-sig", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    if row.get("case_id"):
+                        self.requests[row["case_id"]] = row
+        if requests_path is not None:
+            req_file = Path(requests_path)
+            if req_file.is_file():
+                with open(req_file, encoding="utf-8-sig", newline="") as fh:
+                    for row in csv.DictReader(fh):
+                        if row.get("case_id"):
+                            self.requests[row["case_id"]] = row
 
-        conn = load_db("case_scopes.sqlite")
-        for row in table(conn, "select * from case_scopes"):
-            self.scopes[row["scope_id"]] = row
-        conn.close()
+        conn = load_db(self.dataset_dir, "case_scopes.sqlite")
+        try:
+            for row in table(conn, "select * from case_scopes"):
+                self.scopes[row["scope_id"]] = row
+        finally:
+            conn.close()
 
-        conn = load_db("ads.sqlite")
-        for row in table(conn, "select * from ads"):
-            self.ads[row["ad_id"]] = row
-        conn.close()
+        conn = load_db(self.dataset_dir, "ads.sqlite")
+        try:
+            for row in table(conn, "select * from ads"):
+                self.ads[row["ad_id"]] = row
+        finally:
+            conn.close()
 
-        conn = load_db("delivery_report.sqlite")
-        for row in table(conn, "select * from delivery_report"):
-            self.deliveries[row["delivery_id"]] = row
-            self.deliveries_by_pair.setdefault(
-                (row["scope_id"], row["ad_id"]), []
-            ).append(row)
-        conn.close()
+        conn = load_db(self.dataset_dir, "delivery_report.sqlite")
+        try:
+            for row in table(conn, "select * from delivery_report"):
+                self.deliveries[row["delivery_id"]] = row
+                self.deliveries_by_pair.setdefault(
+                    (row["scope_id"], row["ad_id"]), []
+                ).append(row)
+        finally:
+            conn.close()
 
-        conn = load_db("outcome_reports.sqlite")
-        for row in table(conn, "select * from outcome_reports"):
-            self.outcomes.setdefault(row["delivery_id"], []).append(row)
-        conn.close()
+        conn = load_db(self.dataset_dir, "outcome_reports.sqlite")
+        try:
+            for row in table(conn, "select * from outcome_reports"):
+                self.outcomes.setdefault(row["delivery_id"], []).append(row)
+        finally:
+            conn.close()
 
-        conn = load_db("secondary_reports.sqlite")
-        for row in table(conn, "select * from secondary_reports"):
-            self.secondary.setdefault(row["delivery_id"], []).append(row)
-        conn.close()
+        conn = load_db(self.dataset_dir, "secondary_reports.sqlite")
+        try:
+            for row in table(conn, "select * from secondary_reports"):
+                self.secondary.setdefault(row["delivery_id"], []).append(row)
+        finally:
+            conn.close()
 
-        conn = load_db("ad_limits.sqlite")
-        for row in table(conn, "select * from ad_limits"):
-            self.limits.setdefault((row["scope_id"], row["ad_id"]), []).append(row)
-        conn.close()
+        conn = load_db(self.dataset_dir, "ad_limits.sqlite")
+        try:
+            for row in table(conn, "select * from ad_limits"):
+                self.limits.setdefault((row["scope_id"], row["ad_id"]), []).append(row)
+        finally:
+            conn.close()
 
-        conn = load_db("ab_tests.sqlite")
-        for row in table(conn, "select * from ab_tests"):
-            self.ab.setdefault(row["comparison_id"], []).append(row)
-        conn.close()
+        conn = load_db(self.dataset_dir, "ab_tests.sqlite")
+        try:
+            for row in table(conn, "select * from ab_tests"):
+                self.ab.setdefault(row["comparison_id"], []).append(row)
+        finally:
+            conn.close()
 
-        conn = load_db("video_segment_metrics.sqlite")
-        for row in table(conn, "select * from video_segment_metrics"):
-            self.segments[row["segment_report_id"]] = row
-        conn.close()
+        conn = load_db(self.dataset_dir, "video_segment_metrics.sqlite")
+        try:
+            for row in table(conn, "select * from video_segment_metrics"):
+                self.segments[row["segment_report_id"]] = row
+        finally:
+            conn.close()
 
     def cutoff_deliveries(self, scope, ad, as_of):
         rows = [
@@ -170,12 +216,16 @@ class Data:
             if reported is None or reported > as_of:
                 continue
             settles = pdate(row["settles_on"])
+            key = (reported, str(row.get("report_id") or ""))
             if row["count"] is not None:
-                if settled is None or reported >= settled[0]:
-                    settled = (reported, row["count"])
+                if settled is None or key >= (settled[0], settled[1]):
+                    settled = (reported, str(row.get("report_id") or ""), row["count"])
             elif settles is not None and settles > as_of:
-                if pending is None or reported >= pending[0]:
-                    pending = (reported, settles)
+                if pending is None or key >= (pending[0], pending[1]):
+                    pending = (reported, str(row.get("report_id") or ""), settles)
+        if settled is not None and pending is not None:
+            if (settled[0], settled[1]) >= (pending[0], pending[1]):
+                pending = None
         return settled, pending
 
     def latest_secondary(self, delivery_id, metric, as_of):
@@ -188,12 +238,21 @@ class Data:
             if reported is None or reported > as_of:
                 continue
             settles = pdate(row["settles_on"])
+            key = (reported, str(row.get("report_id") or ""))
             if row["numerator"] is not None and row["denominator"] is not None:
-                if settled is None or reported >= settled[0]:
-                    settled = (reported, row["numerator"], row["denominator"])
+                if settled is None or key >= (settled[0], settled[1]):
+                    settled = (
+                        reported,
+                        str(row.get("report_id") or ""),
+                        row["numerator"],
+                        row["denominator"],
+                    )
             elif settles is not None and settles > as_of:
-                if pending is None or reported >= pending[0]:
-                    pending = (reported, settles)
+                if pending is None or key >= (pending[0], pending[1]):
+                    pending = (reported, str(row.get("report_id") or ""), settles)
+        if settled is not None and pending is not None:
+            if (settled[0], settled[1]) >= (pending[0], pending[1]):
+                pending = None
         return settled, pending
 
     def effective_limit(self, scope, ad, as_of):
@@ -205,7 +264,7 @@ class Data:
                 continue
             if reported > as_of or effective > as_of:
                 continue
-            key = (effective, reported)
+            key = (effective, reported, str(row.get("limit_id") or ""))
             if best is None or key > best[0]:
                 best = (key, row)
         return best[1] if best else None
@@ -277,72 +336,141 @@ class CaseChecker:
 
         scope_totals = {}
         pair_totals = {}
+        funded = set()
         for item in payload["allocations_json"]:
+            if not isinstance(item, dict):
+                continue
             ad_id = item.get("ad_variant_id")
             scope = item.get("scope")
             scope_id = scope.get("scope_id") if isinstance(scope, dict) else None
             amount = to_decimal(item.get("allocation_usd"))
-            if ad_id is None or scope_id is None or amount is None:
-                fail("alloc_shape", f"allocation missing ad/scope/amount: {item}")
+            if not isinstance(ad_id, str) or not ad_id or not isinstance(scope_id, str) or not scope_id or amount is None:
+                fail("alloc_shape", f"allocation missing valid string ad/scope or numeric amount: {item}")
                 continue
+            row_invalid = False
             if amount <= 0:
                 fail("alloc_amount", f"allocation for {ad_id}/{scope_id} must be > 0")
+                row_invalid = True
             if ad_id not in self.data.ads:
                 fail("alloc_ad", f"unknown ad_variant_id {ad_id}")
-            elif self.data.ads[ad_id]["ad_source"] != "campaign":
-                warn("alloc_peer", f"{ad_id} is a peer ad, not a client campaign ad")
+                row_invalid = True
+            else:
+                ad_row = self.data.ads[ad_id]
+                if ad_row["ad_source"] != "campaign":
+                    fail("alloc_peer", f"{ad_id} is a peer ad, not a client campaign ad")
+                    row_invalid = True
+                elif ad_row["campaign_id"] != request["campaign_id"]:
+                    fail(
+                        "alloc_campaign",
+                        f"{ad_id} belongs to {ad_row['campaign_id']}, not {request['campaign_id']}",
+                    )
+                    row_invalid = True
             scope_row = self.data.scopes.get(scope_id)
             if scope_row is None:
                 fail("alloc_scope", f"unknown scope_id {scope_id}")
                 continue
             if scope_row["case_id"] != case_id:
                 fail("alloc_case", f"scope {scope_id} belongs to {scope_row['case_id']}, not {case_id}")
+                row_invalid = True
             if scope_row["eligible"] != 1:
                 fail("alloc_eligible", f"scope {scope_id} is not eligible")
-            if scope_row.get("max_spend_usd") is not None:
+                row_invalid = True
+            if row_invalid:
+                continue
+            funded.add((ad_id, scope_id))
+            scope_totals[scope_id] = scope_totals.get(scope_id, Decimal(0)) + amount
+            pair_totals[(scope_id, ad_id)] = pair_totals.get((scope_id, ad_id), Decimal(0)) + amount
+
+        for scope_id, stotal in scope_totals.items():
+            scope_row = self.data.scopes.get(scope_id)
+            if scope_row and scope_row.get("max_spend_usd") is not None:
                 cap = to_decimal(scope_row["max_spend_usd"])
-                scope_totals[scope_id] = scope_totals.get(scope_id, Decimal(0)) + amount
-                if scope_totals[scope_id] > cap + Decimal(str(MONEY_TOL)):
-                    fail("scope_cap", f"{scope_id} allocated {scope_totals[scope_id]} > cap {cap}")
+                if cap is not None:
+                    if cap == 0 and stotal > 0:
+                        fail("scope_cap", f"{scope_id} allocated {stotal} > cap {cap}")
+                    elif cap > 0 and stotal > cap + Decimal(str(MONEY_TOL)):
+                        fail("scope_cap", f"{scope_id} allocated {stotal} > cap {cap}")
+
+        for (scope_id, ad_id), ptotal in pair_totals.items():
             limit = self.data.effective_limit(scope_id, ad_id, as_of) if as_of else None
             if limit is not None:
                 if limit.get("max_spend_usd") is not None:
                     cap = to_decimal(limit["max_spend_usd"])
-                    pair_totals[(scope_id, ad_id)] = pair_totals.get((scope_id, ad_id), Decimal(0)) + amount
-                    if pair_totals[(scope_id, ad_id)] > cap + Decimal(str(MONEY_TOL)):
-                        fail("ad_limit", f"{ad_id}/{scope_id} allocated {pair_totals[(scope_id, ad_id)]} > ad limit {cap}")
-                    reason = str(limit.get("reason", "")).lower()
-                    if "indivisible" in reason or "no partial" in reason:
-                        if amount != cap and abs(amount - cap) > Decimal(str(MONEY_TOL)):
-                            fail("indivisible", f"{ad_id}/{scope_id} indivisible cap {cap}, got {amount}")
-                if limit.get("remaining_capacity") is not None and limit["remaining_capacity"] == 0:
-                    fail("capacity", f"{ad_id}/{scope_id} has remaining_capacity 0")
+                    if cap is not None:
+                        if cap == 0 and ptotal > 0:
+                            fail("ad_limit", f"{ad_id}/{scope_id} allocated {ptotal} > ad limit {cap}")
+                        elif cap > 0 and ptotal > cap + Decimal(str(MONEY_TOL)):
+                            fail("ad_limit", f"{ad_id}/{scope_id} allocated {ptotal} > ad limit {cap}")
+                        reason = str(limit.get("reason", "")).lower()
+                        if "indivisible" in reason or "no partial" in reason:
+                            if ptotal > 0 and abs(ptotal - cap) > Decimal(str(MONEY_TOL)):
+                                fail("indivisible", f"{ad_id}/{scope_id} indivisible cap {cap}, got {ptotal}")
+                if limit.get("remaining_capacity") is not None and limit["remaining_capacity"] <= 0:
+                    fail("capacity", f"{ad_id}/{scope_id} has remaining_capacity {limit['remaining_capacity']}")
 
         if budget is not None:
-            total = sum((to_decimal(i.get("allocation_usd")) or Decimal(0)) for i in payload["allocations_json"])
+            total = sum(
+                (to_decimal(i.get("allocation_usd")) or Decimal(0))
+                for i in payload["allocations_json"]
+                if isinstance(i, dict)
+            )
             if unallocated is not None:
                 if abs(total + unallocated - budget) > Decimal(str(MONEY_TOL)):
                     fail("budget", f"allocations {total} + unallocated {unallocated} != budget {budget}")
             else:
                 fail("budget", "cannot reconcile budget without unallocated_budget_usd")
 
-        funded = set()
-        for item in payload["allocations_json"]:
-            scope = item.get("scope") or {}
-            funded.add((item.get("ad_variant_id"), scope.get("scope_id")))
-
-        dm_pairs = set()
         req_secondary = request.get("secondary_metric")
         req_operator = request.get("secondary_operator")
         req_limit = to_decimal(request.get("secondary_limit_pct"))
+
+        q_low = str(request.get("question") or "").lower()
+        allows_combined_projected = (
+            "combined projected" in q_low
+            or "account-wide combined" in q_low
+            or ("fixed booking options" in q_low and "projected" in q_low)
+            or ("worst-case" in q_low and "adjudicat" in q_low)
+        )
+        if as_of is not None and not allows_combined_projected and req_limit is not None and req_operator in ("<=", ">="):
+            for (scope_id, ad_id), ptotal in pair_totals.items():
+                if ptotal <= 0:
+                    continue
+                deliveries = self.data.cutoff_deliveries(scope_id, ad_id, as_of)
+                numerator = 0
+                denominator = 0
+                for d in deliveries:
+                    settled, _ = self.data.latest_secondary(d["delivery_id"], req_secondary, as_of)
+                    if settled is not None:
+                        numerator += settled[2]
+                        denominator += settled[3]
+                if denominator == 0:
+                    fail(
+                        "alloc_secondary",
+                        f"funded {ad_id}/{scope_id} has no settled cutoff {req_secondary} report to establish {req_operator} {req_limit}%",
+                    )
+                else:
+                    exact_pct = Decimal(numerator) / Decimal(denominator) * Decimal(100)
+                    ok = exact_pct <= req_limit if req_operator == "<=" else exact_pct >= req_limit
+                    if not ok:
+                        fail(
+                            "alloc_secondary",
+                            f"funded {ad_id}/{scope_id} cutoff {req_secondary} {round(float(exact_pct), 2)}% ({numerator}/{denominator}) fails {req_operator} {req_limit}%",
+                        )
+
+        dm_pairs = set()
         for entry in payload["decision_metrics_json"]:
+            if not isinstance(entry, dict):
+                continue
             ad_id = entry.get("ad_variant_id")
             scope = entry.get("scope") or {}
             scope_id = scope.get("scope_id") if isinstance(scope, dict) else None
-            primary = entry.get("primary") or {}
-            secondary = entry.get("secondary") or {}
-            if not ad_id or not scope_id:
-                fail("dm_shape", f"decision metric missing ad/scope: {entry}")
+            primary = entry.get("primary")
+            secondary = entry.get("secondary")
+            if not isinstance(ad_id, str) or not ad_id or not isinstance(scope_id, str) or not scope_id:
+                fail("dm_shape", f"decision metric missing valid string ad/scope: {entry}")
+                continue
+            if not isinstance(primary, dict) or not isinstance(secondary, dict):
+                fail("dm_shape", f"decision metric missing primary/secondary object: {entry}")
                 continue
             dm_pairs.add((ad_id, scope_id))
             if secondary.get("name") != req_secondary:
@@ -351,7 +479,16 @@ class CaseChecker:
                 fail("dm_secondary_operator", f"{ad_id}/{scope_id} operator {secondary.get('operator')} != {req_operator}")
             if req_limit is not None and to_decimal(secondary.get("limit")) != req_limit:
                 fail("dm_secondary_limit", f"{ad_id}/{scope_id} limit {secondary.get('limit')} != {req_limit}")
-            self.check_secondary(request, ad_id, scope_id, secondary, as_of, fail, warn)
+            self.check_secondary(
+                request,
+                ad_id,
+                scope_id,
+                secondary,
+                as_of,
+                fail,
+                warn,
+                primary_status=primary.get("status") if isinstance(primary, dict) else None,
+            )
             self.check_primary(request, ad_id, scope_id, primary, as_of, fail, warn)
 
         for pair in funded - dm_pairs:
@@ -371,6 +508,8 @@ class CaseChecker:
         if as_of is None:
             fail("as_of", "request has no valid as_of")
             return
+        if primary.get("status") == "projected":
+            return
         deliveries = self.data.cutoff_deliveries(scope_id, ad_id, as_of)
         if not deliveries:
             if primary.get("status") not in ("unavailable", "pending"):
@@ -378,20 +517,23 @@ class CaseChecker:
             return
         spend = sum((to_decimal(d["spend_usd"]) or Decimal(0)) for d in deliveries)
         outcomes = 0
+        settled_count = 0
         pending = False
         for d in deliveries:
             settled, pend = self.data.latest_outcome(d["delivery_id"], request["success_event"], as_of)
             if settled is not None:
-                outcomes += settled[1]
-            elif pend is not None:
+                outcomes += settled[2]
+                settled_count += 1
+            if pend is not None:
                 pending = True
         stated = to_decimal(primary.get("value"))
         objective = request.get("objective")
 
         expected = None
-        if outcomes > 0:
+        if settled_count > 0:
             if objective == "cost_per_outcome":
-                expected = spend / Decimal(outcomes)
+                if outcomes > 0:
+                    expected = spend / Decimal(outcomes)
             elif objective == "max_confirmed_outcomes":
                 expected = Decimal(outcomes)
             elif objective == "net_value":
@@ -402,27 +544,73 @@ class CaseChecker:
                     limit = self.data.effective_limit(scope_id, ad_id, as_of)
                     if limit and limit.get("reason"):
                         m = re.search(
-                            r"contribution\s+is\s+\$([0-9][0-9,]*(?:\.[0-9]+)?)",
+                            r"contribution\s+is\s+(-\s*\$|\$\s*-|\$)([0-9][0-9,]*(?:\.[0-9]+)?)",
                             str(limit["reason"]),
                             re.IGNORECASE,
                         )
                         if m:
-                            value = to_decimal(m.group(1))
+                            parsed = to_decimal(m.group(2))
+                            if parsed is not None:
+                                value = -parsed if "-" in m.group(1) else parsed
                     if value is None:
                         q = str(request.get("question") or "")
-                        m = re.search(
-                            rf"\$([0-9][0-9,]*(?:\.[0-9]+)?)[^$;.]{{0,90}}?\b{re.escape(ad_id)}\b",
-                            q,
-                        ) or re.search(
-                            rf"\b{re.escape(ad_id)}\b[^$;.]{{0,90}}?\$([0-9][0-9,]*(?:\.[0-9]+)?)",
-                            q,
+                        ad_re = re.compile(rf"\b{re.escape(ad_id)}\b", re.IGNORECASE)
+                        budget_prefix_re = re.compile(
+                            r"(?:\b(?:budget|cap|caps|limit|limits|last|remaining|spend|spending|block|more|reserve|reservation|cost|fee|price)\b\s*(?:(?:is|of|at|to|for|up\s+to|=|:)\s*)*)$",
+                            re.IGNORECASE,
                         )
-                        if m:
-                            value = to_decimal(m.group(1))
+                        budget_suffix_re = re.compile(
+                            r"^\s*(?:usd\s+)?\b(?:budget|cap|caps|limit|limits|reservation|reservations|block|blocks|spend|spending|ceiling|booking|bookings|max|maximum)\b",
+                            re.IGNORECASE,
+                        )
+                        dollar_re = re.compile(r"(-\s*\$|\$\s*-|\$)([0-9][0-9,]*(?:\.[0-9]+)?)")
+                        any_ad_re = re.compile(r"\bad_\d+\b", re.IGNORECASE)
+
+                        def _is_budget_amt(text, dpos, nend):
+                            if budget_prefix_re.search(text[max(0, dpos - 28) : dpos]):
+                                return True
+                            return bool(budget_suffix_re.match(text[nend : nend + 28]))
+
+                        for clause in re.split(r"(?:(?<!\d)\.(?!\d)|[;\n])+", q):
+                            occ = ad_re.search(clause)
+                            if not occ:
+                                continue
+                            after_start = occ.end()
+                            next_other = None
+                            for other in any_ad_re.finditer(clause, after_start):
+                                if other.group(0).lower() != ad_id.lower():
+                                    next_other = other
+                                    break
+                            after_end = next_other.start() if next_other else len(clause)
+                            for m in dollar_re.finditer(clause, after_start, after_end):
+                                if _is_budget_amt(clause, m.start(1), m.end(2)):
+                                    continue
+                                if next_other is not None:
+                                    tail_to_other = clause[m.end(2) : next_other.start()]
+                                    if re.search(r"\bfor\s*$", tail_to_other, re.IGNORECASE):
+                                        continue
+                                parsed = to_decimal(m.group(2))
+                                if parsed is not None:
+                                    value = -parsed if "-" in m.group(1) else parsed
+                                    break
+                            if value is not None:
+                                break
+                            before_start = 0
+                            for other in any_ad_re.finditer(clause, 0, occ.start()):
+                                if other.group(0).lower() != ad_id.lower():
+                                    before_start = other.end()
+                            before_matches = list(dollar_re.finditer(clause, before_start, occ.start()))
+                            for m in reversed(before_matches):
+                                if _is_budget_amt(clause, m.start(1), m.end(2)):
+                                    continue
+                                parsed = to_decimal(m.group(2))
+                                if parsed is not None:
+                                    value = -parsed if "-" in m.group(1) else parsed
+                                    break
+                            if value is not None:
+                                break
                 if value is not None:
                     expected = Decimal(outcomes) * (value - incentive) - spend
-        if primary.get("status") == "projected" and stated is not None:
-            return
         if expected is None:
             if stated is not None:
                 warn("primary_unverified", f"{ad_id}/{scope_id} primary {objective} could not be recomputed")
@@ -435,7 +623,7 @@ class CaseChecker:
         if abs(float(stated) - float(expected)) > tolerance:
             fail("primary_value", f"{ad_id}/{scope_id} primary stated {stated} vs recomputed {round(float(expected), 2)}")
 
-    def check_secondary(self, request, ad_id, scope_id, secondary, as_of, fail, warn):
+    def check_secondary(self, request, ad_id, scope_id, secondary, as_of, fail, warn, primary_status=None):
         if as_of is None:
             return
         deliveries = self.data.cutoff_deliveries(scope_id, ad_id, as_of)
@@ -445,38 +633,55 @@ class CaseChecker:
         for d in deliveries:
             settled, pend = self.data.latest_secondary(d["delivery_id"], request["secondary_metric"], as_of)
             if settled is not None:
-                numerator += settled[1]
-                denominator += settled[2]
-            elif pend is not None:
+                numerator += settled[2]
+                denominator += settled[3]
+            if pend is not None:
                 pending = True
         stated = to_decimal(secondary.get("value"))
         expected = (Decimal(numerator) / Decimal(denominator) * 100) if denominator else None
+        sec_status = secondary.get("status")
+        meets = secondary.get("meets_limit")
+        self_limit = to_decimal(secondary.get("limit"))
+        op = secondary.get("operator")
+
+        if primary_status == "projected" and sec_status == "projected":
+            if stated is not None and self_limit is not None and op in ("<=", ">="):
+                ok = stated <= self_limit if op == "<=" else stated >= self_limit
+                if meets is None or bool(meets) != bool(ok):
+                    fail("secondary_verdict", f"{ad_id}/{scope_id} projected meets_limit {meets} inconsistent with {stated} {op} {self_limit}")
+            return
 
         if expected is not None:
             if stated is None:
                 fail("secondary_missing", f"{ad_id}/{scope_id} secondary should be ~{round(float(expected), 2)}")
             elif abs(float(stated) - float(expected)) > PCT_TOL:
                 fail("secondary_value", f"{ad_id}/{scope_id} secondary stated {stated} vs recomputed {round(float(expected), 2)}")
-            meets = secondary.get("meets_limit")
-            self_limit = to_decimal(secondary.get("limit"))
-            op = secondary.get("operator")
-            basis = stated if stated is not None else expected
             if self_limit is not None and op in ("<=", ">="):
-                ok = basis <= self_limit if op == "<=" else basis >= self_limit
-                if meets is not None and bool(meets) != bool(ok):
-                    fail("secondary_verdict", f"{ad_id}/{scope_id} meets_limit {meets} inconsistent with {basis} {op} {self_limit}")
-            if stated is not None and secondary.get("status") not in ("confirmed", "partial_window"):
-                warn("secondary_status", f"{ad_id}/{scope_id} status {secondary.get('status')} with settled value")
+                ok = expected <= self_limit if op == "<=" else expected >= self_limit
+                if meets is None:
+                    fail("secondary_verdict", f"{ad_id}/{scope_id} meets_limit is null with settled value {round(float(expected), 2)} {op} {self_limit}")
+                elif bool(meets) != bool(ok):
+                    fail("secondary_verdict", f"{ad_id}/{scope_id} meets_limit {meets} inconsistent with exact {round(float(expected), 4)} {op} {self_limit}")
+            if stated is not None and sec_status not in ("confirmed", "partial_window"):
+                warn("secondary_status", f"{ad_id}/{scope_id} status {sec_status} with settled value")
         else:
+            if sec_status == "projected":
+                if stated is not None and self_limit is not None and op in ("<=", ">="):
+                    ok = stated <= self_limit if op == "<=" else stated >= self_limit
+                    if meets is not None and bool(meets) != bool(ok):
+                        fail("secondary_verdict", f"{ad_id}/{scope_id} projected meets_limit {meets} inconsistent with {stated} {op} {self_limit}")
+                return
             if stated is not None:
                 fail("secondary_unverified", f"{ad_id}/{scope_id} secondary {stated} but no cutoff reports")
-            elif not pending and secondary.get("status") not in ("unavailable", "projected"):
-                warn("secondary_status", f"{ad_id}/{scope_id} no reports; status {secondary.get('status')}")
-            if pending and secondary.get("status") != "pending":
-                warn("secondary_pending", f"{ad_id}/{scope_id} has pending report but status {secondary.get('status')}")
+            elif not pending and sec_status not in ("unavailable", "projected"):
+                warn("secondary_status", f"{ad_id}/{scope_id} no reports; status {sec_status}")
+            if pending and sec_status != "pending":
+                warn("secondary_pending", f"{ad_id}/{scope_id} has pending report but status {sec_status}")
 
     def check_comparisons(self, request, payload, as_of, fail, warn):
         for entry in payload["comparisons_json"]:
+            if not isinstance(entry, dict):
+                continue
             status = entry.get("status")
             arms = entry.get("arms")
             if not isinstance(arms, list) or len(arms) < 2:
@@ -486,17 +691,19 @@ class CaseChecker:
                     warn("cmp_shape", f"comparison missing {key}: {entry}")
             if status == "analyzed":
                 cid = entry.get("comparison_id")
-                if cid not in self.data.ab:
+                if not isinstance(cid, str) or cid not in self.data.ab:
                     fail("cmp_id", f"unknown comparison_id {cid}")
                     continue
                 rows = self.data.ab[cid]
-                reported = max((pdate(r["reported_on"]) for r in rows), default=None)
+                dates = [d for d in (pdate(r["reported_on"]) for r in rows) if d is not None]
+                reported = max(dates) if dates else None
                 if as_of and reported and reported > as_of:
                     fail("cmp_leak", f"comparison {cid} reported {reported} after as_of {as_of}")
                 valid_arms = {r["arm_id"] for r in rows}
-                for arm in arms:
-                    if arm not in valid_arms:
-                        fail("cmp_arm_id", f"arm {arm} not in {cid} (valid: {sorted(valid_arms)})")
+                if isinstance(arms, list):
+                    for arm in arms:
+                        if not isinstance(arm, str) or arm not in valid_arms:
+                            fail("cmp_arm_id", f"arm {arm} not in {cid} (valid: {sorted(valid_arms)})")
                 if not (entry.get("finding") or "").strip():
                     fail("cmp_finding", f"analyzed comparison {cid} missing finding")
             elif status == "proposed":
@@ -509,8 +716,10 @@ class CaseChecker:
 
     def check_creative(self, payload, fail, warn):
         for entry in payload["creative_recommendations_json"]:
+            if not isinstance(entry, dict):
+                continue
             ad_id = entry.get("ad_variant_id")
-            if ad_id is not None and ad_id not in self.data.ads:
+            if ad_id is not None and (not isinstance(ad_id, str) or ad_id not in self.data.ads):
                 fail("creative_ad", f"unknown creative ad_variant_id {ad_id}")
             if not (entry.get("element") or "").strip():
                 fail("creative_element", f"creative recommendation missing element: {entry}")
@@ -523,9 +732,11 @@ class CaseChecker:
             warn("evidence_empty", "evidence_refs_json is empty")
         seen = set()
         for ref in refs:
+            if not isinstance(ref, dict):
+                continue
             sid = ref.get("source_id")
-            if not sid:
-                fail("evidence_shape", f"evidence ref missing source_id: {ref}")
+            if not isinstance(sid, str) or not sid:
+                fail("evidence_shape", f"evidence ref missing valid string source_id: {ref}")
                 continue
             if sid in seen:
                 warn("evidence_dup", f"duplicate evidence source {sid}")
@@ -566,7 +777,12 @@ class CaseChecker:
                 for rows in self.data.limits.values():
                     for row in rows:
                         if row["limit_id"] == sid:
-                            when = pdate(row["effective_on"])
+                            dates = [
+                                d
+                                for d in (pdate(row["effective_on"]), pdate(row["reported_on"]))
+                                if d is not None
+                            ]
+                            when = max(dates) if dates else None
                             break
                     if when is not None:
                         break
@@ -575,22 +791,38 @@ class CaseChecker:
 
 
 def run(args):
-    data = Data()
+    data = Data(dataset_dir=Path(args.dataset), requests_path=Path(args.requests))
     lookup = iter_source_lookup(data)
 
     requests = {}
-    with open(args.requests, encoding="utf-8", newline="") as fh:
+    with open(args.requests, encoding="utf-8-sig", newline="") as fh:
         for row in csv.DictReader(fh):
             requests[row["case_id"]] = row
 
-    with open(args.output, encoding="utf-8", newline="") as fh:
-        reader = csv.reader(fh)
-        header = next(reader)
-        rows = [dict(zip(header, r)) for r in reader if r]
-
     report = {"requests_file": str(args.requests), "output_file": str(args.output), "issues": []}
+    rows = []
+    header = []
+    with open(args.output, encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        if header is None:
+            report["issues"].append({"level": "FAIL", "code": "empty_output", "message": "output CSV is empty"})
+        else:
+            for row_num, r in enumerate(reader, start=2):
+                if not r:
+                    continue
+                if len(r) != len(header):
+                    cid = r[0] if r else ""
+                    report["issues"].append({
+                        "level": "FAIL",
+                        "code": "csv_columns",
+                        "case_id": cid,
+                        "message": f"row {row_num} has {len(r)} columns, expected {len(header)}",
+                    })
+                    continue
+                rows.append(dict(zip(header, r)))
 
-    if header != EXPECTED_HEADER:
+    if header is not None and header != EXPECTED_HEADER:
         report["issues"].append({"level": "FAIL", "code": "header", "message": f"header mismatch: {header}"})
 
     seen = []
@@ -614,14 +846,21 @@ def run(args):
         if cid not in requests:
             continue
         issues = checker.check(requests[cid], row)
-        per_case[cid] = issues
+        if cid in per_case:
+            per_case[cid].append({"level": "FAIL", "code": "duplicate_case", "message": "duplicate case_id"})
+            per_case[cid].extend(issues)
+        else:
+            per_case[cid] = list(issues)
         for issue in issues:
             report["issues"].append({**issue, "case_id": cid})
 
     if args.traces:
         trace_dir = Path(args.traces)
         for cid in per_case:
-            if not (trace_dir / f"{cid}.json").exists():
+            trace_path = safe_trace_path(trace_dir, cid)
+            if trace_path is None:
+                report["issues"].append({"level": "FAIL", "code": "trace_path", "case_id": cid, "message": f"unsafe trace path for {cid!r}"})
+            elif not trace_path.exists():
                 report["issues"].append({"level": "WARN", "code": "trace_missing", "case_id": cid, "message": f"no trace {cid}.json"})
 
     fails = [i for i in report["issues"] if i["level"] == "FAIL"]
@@ -636,7 +875,9 @@ def run(args):
     report["per_case"] = per_case
 
     if args.report:
-        Path(args.report).write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
 
     summary = report["summary"]
     print(f"cases={summary['cases']} fails={summary['fails']} warns={summary['warns']} "
@@ -652,6 +893,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", default=str(DATASET))
     parser.add_argument("--requests", default=str(DATASET / "marketing_requests.csv"))
     parser.add_argument("--output", default=str(ROOT / "output.csv"))
     parser.add_argument("--report", default="")

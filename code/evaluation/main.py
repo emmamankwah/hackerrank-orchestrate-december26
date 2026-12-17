@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import subprocess
 import sys
 from collections import defaultdict
@@ -25,18 +26,35 @@ for candidate in [Path(__file__).resolve().parent, *Path(__file__).resolve().par
         break
 
 
-def read_csv(path: Path) -> tuple[list[str], dict[str, dict[str, str]]]:
+def read_csv(path: Path) -> tuple[list[str], dict[str, dict[str, str]], list[str]]:
+    rows_by_case: dict[str, dict[str, str]] = {}
+    duplicates: list[str] = []
     with path.open(encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
-        return list(reader.fieldnames or []), {
-            row["case_id"]: row for row in reader if row.get("case_id")
-        }
+        header = list(reader.fieldnames or [])
+        for row in reader:
+            cid = row.get("case_id")
+            if not cid:
+                continue
+            if cid in rows_by_case:
+                duplicates.append(cid)
+            else:
+                rows_by_case[cid] = row
+    return header, rows_by_case, duplicates
 
 
 def run_json_command(command: list[str], report_path: Path) -> tuple[int, dict[str, Any]]:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.unlink(missing_ok=True)
-    result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    result = subprocess.run(
+        command,
+        cwd=ROOT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    )
     if result.stdout:
         print(result.stdout.rstrip())
     if result.stderr:
@@ -75,9 +93,10 @@ def make_report(
     report_path: Path,
     reference_path: Path | None,
     scratch_dir: Path,
+    dataset_dir: Path = DATASET,
 ) -> tuple[dict[str, Any], str]:
-    request_header, requests = read_csv(requests_path)
-    output_header, output = read_csv(output_path)
+    request_header, requests, _ = read_csv(requests_path)
+    output_header, output, output_duplicates = read_csv(output_path)
     expected_header = [
         "case_id",
         "allocations_json",
@@ -95,6 +114,14 @@ def make_report(
                 "level": "FAIL",
                 "code": "header",
                 "message": f"Output header mismatch: {output_header}",
+            }
+        )
+    if output_duplicates:
+        global_issues.append(
+            {
+                "level": "FAIL",
+                "code": "duplicate_case",
+                "message": f"Duplicate case_id rows in output CSV: {sorted(set(output_duplicates))[:10]}",
             }
         )
     missing = sorted(set(requests) - set(output))
@@ -120,6 +147,8 @@ def make_report(
     command = [
         sys.executable,
         str(EVALUATION_DIR / "independent_review.py"),
+        "--dataset",
+        str(dataset_dir),
         "--requests",
         str(requests_path),
         "--output",
@@ -165,7 +194,7 @@ def make_report(
 
     reference_summary = None
     if reference_path is not None:
-        _, reference_rows = read_csv(reference_path)
+        _, reference_rows, _ = read_csv(reference_path)
         reference_summary = {
             "file": str(reference_path),
             "cases": len(reference_rows),
@@ -289,6 +318,7 @@ def make_report(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate generated campaign plans.")
+    parser.add_argument("--dataset", type=Path, default=DATASET)
     parser.add_argument(
         "--requests", type=Path, default=DATASET / "marketing_requests.csv"
     )
@@ -325,6 +355,7 @@ def main() -> int:
         args.report.resolve(),
         args.reference.resolve() if args.reference else None,
         args.scratch.resolve(),
+        dataset_dir=args.dataset.resolve(),
     )
     print(
         f"verdicts={len(report['verdicts'])} "

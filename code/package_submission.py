@@ -7,7 +7,7 @@ import json
 import shutil
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 def find_root() -> Path:
@@ -38,8 +38,34 @@ SKIP_FILES = {
     ".env.local",
     "evaluation.md",
     "usage_report.md",
+    "offline_generate.py",
 }
+FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".key", ".pem"}
 ARCHIVE_FORBIDDEN_PARTS = SKIP_NAMES - {"traces"}
+
+
+def _is_forbidden_filename(name: str) -> bool:
+    lower = name.lower()
+    if name in SKIP_FILES:
+        return True
+    if lower == ".env" or lower.startswith(".env.") or ".env" in lower:
+        return True
+    if Path(name).suffix.lower() in FORBIDDEN_SUFFIXES:
+        return True
+    return False
+
+
+def _is_zip_slip_path(member_name: str) -> bool:
+    if not member_name or member_name.startswith(("/", "\\")):
+        return True
+    if "\\" in member_name:
+        return True
+    pure = PurePosixPath(member_name)
+    if pure.is_absolute() or ".." in pure.parts:
+        return True
+    if pure.parts and ":" in pure.parts[0]:
+        return True
+    return False
 
 
 def copy_source() -> None:
@@ -56,7 +82,7 @@ def copy_source() -> None:
         relative = path.relative_to(SOURCE)
         if any(part in SKIP_NAMES for part in relative.parts):
             continue
-        if path.name in SKIP_FILES or path.suffix in {".pyc", ".pyo"}:
+        if _is_forbidden_filename(path.name):
             continue
         if path == readme:
             continue
@@ -173,18 +199,35 @@ def verify_archive() -> list[str]:
             "evaluation/evaluation.md",
             "evaluation/usage_report.md",
         }
+        zip_slip = [name for name in names if _is_zip_slip_path(name)]
+        if zip_slip:
+            raise ValueError("Archive contains unsafe zip-slip paths: " + ", ".join(zip_slip))
+        forbidden = []
+        for name in names:
+            pure = PurePosixPath(name)
+            fname = pure.name.lower()
+            if (
+                name.startswith("dataset/")
+                or fname == ".env"
+                or fname.startswith(".env.")
+                or ".env" in fname
+                or fname == "offline_generate.py"
+                or pure.suffix.lower() == ".zip"
+                or pure.suffix.lower() in FORBIDDEN_SUFFIXES
+                or any(part in ARCHIVE_FORBIDDEN_PARTS for part in pure.parts)
+            ):
+                forbidden.append(name)
+        if forbidden:
+            raise ValueError("Archive contains excluded files: " + ", ".join(forbidden))
         missing = sorted(required - set(names))
         if missing:
             raise ValueError("Archive missing required files: " + ", ".join(missing))
-        forbidden = [
-            name
+        has_trace = any(
+            name.startswith("evaluation/traces/") and name.endswith(".json")
             for name in names
-            if name.startswith("dataset/")
-            or ".env" in Path(name).name
-            or any(part in ARCHIVE_FORBIDDEN_PARTS for part in Path(name).parts)
-        ]
-        if forbidden:
-            raise ValueError("Archive contains excluded files: " + ", ".join(forbidden))
+        )
+        if not has_trace:
+            raise ValueError("Archive missing scored traces under evaluation/traces/*.json")
         with tempfile.TemporaryDirectory(prefix="code-zip-check-") as temp:
             archive.extractall(temp)
             extracted = Path(temp)
@@ -196,10 +239,17 @@ def verify_archive() -> list[str]:
 
 def main() -> int:
     check_output_coverage()
-    copy_source()
-    add_run_artifacts()
-    make_archive()
-    names = verify_archive()
+    stage_created = False
+    try:
+        copy_source()
+        stage_created = True
+        add_run_artifacts()
+        make_archive()
+        names = verify_archive()
+    except Exception:
+        if stage_created and STAGE.exists():
+            shutil.rmtree(STAGE, ignore_errors=True)
+        raise
     print(f"Created {ARCHIVE} with {len(names)} files.")
     for name in names:
         print(name)
