@@ -1,4 +1,4 @@
-"""Tool-using campaign planning agent with deterministic evidence guards."""
+"""Tool-using campaign planning agent with deterministic evidence guards and multi-backend support."""
 
 from __future__ import annotations
 
@@ -6,6 +6,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -43,6 +48,193 @@ def _schema(properties: dict[str, Any], required: list[str] | None = None) -> di
     }
 
 
+# Strict JSON Schema for Codex `--output-schema` structured responses.
+PLAN_OUTPUT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "allocations_json",
+        "unallocated_budget_usd",
+        "decision_metrics_json",
+        "creative_recommendations_json",
+        "comparisons_json",
+        "evidence_refs_json",
+        "rationale",
+    ],
+    "properties": {
+        "allocations_json": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["ad_variant_id", "scope", "allocation_usd"],
+                "properties": {
+                    "ad_variant_id": {"type": "string"},
+                    "scope": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["scope_id"],
+                        "properties": {"scope_id": {"type": "string"}},
+                    },
+                    "allocation_usd": {"type": "number"},
+                },
+            },
+        },
+        "unallocated_budget_usd": {"type": "number"},
+        "decision_metrics_json": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "ad_variant_id",
+                    "scope",
+                    "spend_usd",
+                    "qualifying_outcomes",
+                    "primary",
+                    "secondary",
+                ],
+                "properties": {
+                    "ad_variant_id": {"type": "string"},
+                    "scope": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["scope_id"],
+                        "properties": {"scope_id": {"type": "string"}},
+                    },
+                    "spend_usd": {"type": ["number", "null"]},
+                    "qualifying_outcomes": {"type": ["integer", "null"]},
+                    "primary": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["name", "value", "unit", "status"],
+                        "properties": {
+                            "name": {"type": "string"},
+                            "value": {"type": ["number", "null"]},
+                            "unit": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": [
+                                    "confirmed",
+                                    "pending",
+                                    "unavailable",
+                                    "partial_window",
+                                    "projected",
+                                ],
+                            },
+                        },
+                    },
+                    "secondary": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": [
+                            "name",
+                            "value",
+                            "unit",
+                            "status",
+                            "operator",
+                            "limit",
+                            "meets_limit",
+                            "numerator",
+                            "denominator",
+                        ],
+                        "properties": {
+                            "name": {"type": "string"},
+                            "value": {"type": ["number", "null"]},
+                            "unit": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": [
+                                    "confirmed",
+                                    "pending",
+                                    "unavailable",
+                                    "partial_window",
+                                    "projected",
+                                ],
+                            },
+                            "operator": {"type": "string", "enum": ["<=", ">="]},
+                            "limit": {"type": "number"},
+                            "meets_limit": {"type": ["boolean", "null"]},
+                            "numerator": {"type": ["integer", "null"]},
+                            "denominator": {"type": ["integer", "null"]},
+                        },
+                    },
+                },
+            },
+        },
+        "creative_recommendations_json": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "ad_variant_id",
+                    "element",
+                    "proposed_change",
+                    "reference",
+                    "reason",
+                    "source_id",
+                ],
+                "properties": {
+                    "ad_variant_id": {"type": ["string", "null"]},
+                    "element": {"type": "string"},
+                    "proposed_change": {"type": "string"},
+                    "reference": {"type": ["string", "null"]},
+                    "reason": {"type": ["string", "null"]},
+                    "source_id": {"type": ["string", "null"]},
+                },
+            },
+        },
+        "comparisons_json": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "status",
+                    "comparison_id",
+                    "arms",
+                    "varied",
+                    "held_fixed",
+                    "finding",
+                    "decision_rule",
+                    "estimated_cost_usd",
+                    "available_for_test_usd",
+                    "fits_budget",
+                    "fits_deadline",
+                ],
+                "properties": {
+                    "status": {"type": "string", "enum": ["analyzed", "proposed"]},
+                    "comparison_id": {"type": ["string", "null"]},
+                    "arms": {"type": "array", "items": {"type": "string"}},
+                    "varied": {"type": "array", "items": {"type": "string"}},
+                    "held_fixed": {"type": "array", "items": {"type": "string"}},
+                    "finding": {"type": ["string", "null"]},
+                    "decision_rule": {"type": ["string", "null"]},
+                    "estimated_cost_usd": {"type": ["number", "null"]},
+                    "available_for_test_usd": {"type": ["number", "null"]},
+                    "fits_budget": {"type": ["boolean", "null"]},
+                    "fits_deadline": {"type": ["boolean", "null"]},
+                },
+            },
+        },
+        "evidence_refs_json": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["source_id", "detail"],
+                "properties": {
+                    "source_id": {"type": "string"},
+                    "detail": {"type": "string"},
+                },
+            },
+        },
+        "rationale": {"type": "string"},
+    },
+}
+
+
 TOOL_DEFINITIONS = [
     {
         "name": "get_campaign_brief",
@@ -71,7 +263,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "inspect_creative_media",
-        "description": "Open the local image or sample frames from a local video, with the ad's copy and CTA. Use a known ad ID.",
+        "description": "Open the local image or sample frames from a local video, with the ad's copy, CTA, and VLM visual inspection. Use a known ad ID.",
         "input_schema": _schema({"ad_id": {"type": "string"}}),
     },
     {
@@ -180,9 +372,16 @@ class ToolResult:
 class CaseTools:
     """Case-scoped read tools and allocation validator."""
 
-    def __init__(self, store: DatasetStore, request: RequestRecord):
+    def __init__(
+        self,
+        store: DatasetStore,
+        request: RequestRecord,
+        include_images: bool = True,
+    ):
         self.store = store
         self.request = request
+        self.include_images = include_images
+        self.brief_text: str = ""
         self.performance: dict[str, Any] | None = None
         self.comparisons: dict[str, Any] | None = None
         self.scopes: dict[str, Any] | None = None
@@ -191,8 +390,12 @@ class CaseTools:
 
     def _performance_ids(self, payload: dict[str, Any]) -> list[str]:
         result = {self.request.case_id}
-        for pair in [*payload.get("pairs", []), *payload.get("peer_benchmarks", [])]:
-            for key in ("ad_variant_id", "scope_id"):
+        for pair in [
+            *payload.get("pairs", []),
+            *payload.get("peer_benchmarks", []),
+            *payload.get("referenced_deliveries", []),
+        ]:
+            for key in ("ad_variant_id", "scope_id", "delivery_id"):
                 if pair.get(key):
                     result.add(str(pair[key]))
             for values in pair.get("source_ids", {}).values():
@@ -306,6 +509,33 @@ class CaseTools:
 
         if total > req.budget_usd:
             errors.append(f"allocations {total} exceed budget {req.budget_usd}")
+
+        # Enforce secondary limit compliance for historical pairs unless question specifies a combined projected rollout rule
+        q_low = (req.question or "").lower()
+        allows_combined_projected = (
+            "combined projected" in q_low
+            or "account-wide" in q_low
+            or "fixed booking options" in q_low
+        )
+        if self.performance and not allows_combined_projected:
+            by_pair = {
+                (p["scope_id"], p["ad_variant_id"]): p
+                for p in self.performance.get("pairs", [])
+            }
+            for (scope_id, ad_id), amount in pair_totals.items():
+                if amount <= 0:
+                    continue
+                pm = by_pair.get((scope_id, ad_id))
+                if pm is None:
+                    continue
+                sec = pm.get("secondary") or {}
+                if sec.get("meets_limit") is not True:
+                    errors.append(
+                        f"{ad_id}/{scope_id} secondary metric {sec.get('name')} is "
+                        f"{sec.get('value')}% ({sec.get('status')}, meets_limit={sec.get('meets_limit')}) "
+                        f"and does not establish {sec.get('operator')} {sec.get('limit')}%"
+                    )
+
         return {
             "passed": not errors,
             "errors": errors,
@@ -325,6 +555,7 @@ class CaseTools:
                 )
             brief = self.store.briefs.get(campaign_id)
             text = brief or f"No brief found for {campaign_id}."
+            self.brief_text = text
             return ToolResult(text, [req.case_id, campaign_id])
 
         if name == "get_case_scopes_and_limits":
@@ -351,7 +582,9 @@ class CaseTools:
 
         if name == "inspect_creative_media":
             ad_id = str(args.get("ad_id") or "")
-            result = inspect_creative_media(self.store, req, ad_id)
+            result = inspect_creative_media(
+                self.store, req, ad_id, include_images=self.include_images
+            )
             if ad_id:
                 self.creative_inspections[ad_id] = result
             return ToolResult(
@@ -379,6 +612,8 @@ class CaseTools:
 
 class AnthropicMessagesClient:
     """Anthropic Messages client with explicit token and usage handling."""
+
+    mode = "tool_loop"
 
     def __init__(
         self,
@@ -455,12 +690,138 @@ class AnthropicMessagesClient:
         self.http.close()
 
 
+def _detect_codex_model() -> str:
+    cfg = Path.home() / ".codex" / "config.toml"
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r'^\s*model\s*=\s*"([^"]+)"', line)
+            if m:
+                return m.group(1)
+    return "gpt-6-luna"
+
+
+class CodexExecClient:
+    """Thread-safe Codex CLI client using structured JSON schema output and real token usage."""
+
+    mode = "dossier"
+
+    def __init__(
+        self,
+        model: str | None = None,
+        reasoning_effort: str = "medium",
+        timeout_seconds: float = 180.0,
+    ):
+        exe = shutil.which("codex.cmd") or shutil.which("codex")
+        if not exe:
+            raise RuntimeError("codex CLI executable was not found in PATH.")
+        self.exe = exe
+        self.explicit_model = model
+        self.model = model or _detect_codex_model()
+        self.provider = "codex-cli"
+        self.reasoning_effort = reasoning_effort
+        self.timeout_seconds = timeout_seconds
+        self._tmp_root = Path(tempfile.mkdtemp(prefix="codex-campaign-agent-"))
+        self._clean_cwd = self._tmp_root / "cwd"
+        self._clean_cwd.mkdir(parents=True, exist_ok=True)
+        self._schema_path = self._tmp_root / "plan_schema.json"
+        self._schema_path.write_text(
+            json.dumps(PLAN_OUTPUT_JSON_SCHEMA, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def generate_plan_json(
+        self,
+        *,
+        system: str,
+        user_prompt: str,
+        image_paths: list[Path] | None = None,
+    ) -> tuple[str, dict[str, int]]:
+        cmd = [
+            self.exe,
+            "exec",
+            "--ephemeral",
+            "--json",
+            "--skip-git-repo-check",
+            "-s",
+            "read-only",
+            "-C",
+            str(self._clean_cwd),
+            "-c",
+            f'model_reasoning_effort="{self.reasoning_effort}"',
+            "--output-schema",
+            str(self._schema_path),
+        ]
+        if self.explicit_model:
+            cmd.extend(["-m", self.explicit_model])
+        for img in image_paths or []:
+            cmd.extend(["-i", str(img)])
+        cmd.append("-")
+
+        full_prompt = f"{system}\n\n---\n\n{user_prompt}"
+        last_exc: Exception | None = None
+        proc = None
+        for retry in range(3):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=full_prompt,
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    timeout=self.timeout_seconds,
+                )
+                if proc.returncode == 0:
+                    break
+                last_exc = RuntimeError(
+                    f"codex exec failed with rc={proc.returncode}: {proc.stderr[:600]}"
+                )
+            except subprocess.TimeoutExpired as exc:
+                last_exc = RuntimeError(f"codex exec timed out after {self.timeout_seconds}s")
+            if retry < 2:
+                time.sleep(3 * (retry + 1))
+        if proc is None or proc.returncode != 0:
+            raise last_exc or RuntimeError("codex exec failed")
+
+        final_text = ""
+        usage = {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+        }
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            etype = event.get("type")
+            if etype == "item.completed":
+                item = event.get("item") or {}
+                if item.get("type") == "agent_message" and item.get("text"):
+                    final_text = str(item["text"])
+            elif etype == "turn.completed":
+                raw_usage = event.get("usage") or {}
+                usage["input_tokens"] = int(raw_usage.get("input_tokens", 0))
+                usage["cached_input_tokens"] = int(raw_usage.get("cached_input_tokens", 0))
+                usage["output_tokens"] = int(raw_usage.get("output_tokens", 0))
+
+        if not final_text:
+            raise RuntimeError(f"codex exec returned no final agent_message: {proc.stdout[:400]}")
+        return final_text, usage
+
+    def close(self) -> None:
+        shutil.rmtree(self._tmp_root, ignore_errors=True)
+
+
 @dataclass
 class RunUsage:
     provider: str
     model: str
     calls: int = 0
     input_tokens: int = 0
+    cached_input_tokens: int = 0
     output_tokens: int = 0
     cases: int = 0
 
@@ -469,7 +830,7 @@ class CampaignAgent:
     def __init__(
         self,
         store: DatasetStore,
-        client: AnthropicMessagesClient | None = None,
+        client: AnthropicMessagesClient | CodexExecClient | None = None,
         system_prompt: str = SYSTEM_PROMPT,
     ):
         self.store = store
@@ -479,6 +840,7 @@ class CampaignAgent:
             (system_prompt + _json_text(TOOL_DEFINITIONS)).encode("utf-8")
         ).hexdigest()
         self.usage = RunUsage(self.client.provider, self.client.model)
+        self._usage_lock = threading.Lock()
 
     def _user_prompt(self, req: RequestRecord) -> str:
         return (
@@ -491,6 +853,8 @@ class CampaignAgent:
             f"budget_usd: {req.budget_usd}\n"
             f"objective: {req.objective}\n"
             f"success_event: {req.success_event}\n"
+            f"outcome_value_usd: {req.outcome_value_usd if req.outcome_value_usd is not None else 'not supplied (check question and ad_limits.reason for signed per-ad terms)'}\n"
+            f"incentive_cost_usd: {req.incentive_cost_usd}\n"
             f"secondary_metric: {req.secondary_metric}\n"
             f"secondary_operator: {req.secondary_operator}\n"
             f"secondary_limit_pct: {req.secondary_limit_pct}\n"
@@ -508,6 +872,7 @@ class CampaignAgent:
         retrieved: set[str],
         usage: dict[str, Any],
     ) -> str:
+        assert isinstance(self.client, AnthropicMessagesClient)
         for _ in range(MAX_TOOL_ROUNDS):
             response = self.client.create(
                 system=self.system_prompt,
@@ -578,6 +943,7 @@ class CampaignAgent:
             "get_case_scopes_and_limits",
             "query_performance_at_cutoff",
             "query_ab_tests",
+            "query_video_segments",
         ]
         results = []
         for name in ordered:
@@ -621,6 +987,189 @@ class CampaignAgent:
         )
         return True
 
+    def _needs_peer_context(self, req: RequestRecord) -> bool:
+        q = (req.question or "").lower()
+        if any(
+            term in q
+            for term in (
+                "peer",
+                "competitor",
+                "benchmark",
+                "borrow",
+                "new creative",
+                "new still",
+                "new ad",
+                "brief for one new",
+                "other company",
+                "similar company",
+            )
+        ):
+            return True
+        for ad in self.store.ads_by_campaign.get(req.campaign_id, []):
+            if ad.ad_source == "peer" and ad.brand and ad.brand.lower() in q:
+                return True
+        return False
+
+    def _collect_relevant_ad_ids(self, req: RequestRecord, tools: CaseTools) -> list[str]:
+        ad_ids: set[str] = set()
+        needs_peer = self._needs_peer_context(req)
+        if tools.performance:
+            for pair in tools.performance.get("pairs", []):
+                if pair.get("ad_variant_id"):
+                    ad_ids.add(str(pair["ad_variant_id"]))
+            for pair in tools.performance.get("referenced_deliveries", []):
+                if pair.get("ad_variant_id"):
+                    ad_ids.add(str(pair["ad_variant_id"]))
+            if needs_peer:
+                for pair in tools.performance.get("peer_benchmarks", []):
+                    if pair.get("ad_variant_id"):
+                        ad_ids.add(str(pair["ad_variant_id"]))
+        if tools.scopes:
+            for scope in tools.scopes.get("scopes", []):
+                for lim in scope.get("ad_limits", []):
+                    if lim.get("ad_id"):
+                        ad_ids.add(str(lim["ad_id"]))
+        if tools.comparisons:
+            for cmp_item in tools.comparisons.get("comparisons", []):
+                for arm in cmp_item.get("arms", []):
+                    for aid in arm.get("ad_ids", []):
+                        ad_ids.add(str(aid))
+        for aid in re.findall(r"\bad_\d+\b", req.question or ""):
+            if aid in self.store.ads_by_id:
+                ad_ids.add(aid)
+        if needs_peer:
+            for ad in self.store.ads_by_campaign.get(req.campaign_id, []):
+                if ad.ad_source == "peer":
+                    ad_ids.add(ad.ad_id)
+        return sorted(ad_ids)
+
+    def _ranked_candidates_table(self, req: RequestRecord, tools: CaseTools) -> str:
+        """Produce a clean, exact ranked table of all eligible-scope client pairs for fast comparison."""
+        perf = tools.performance or {}
+        pairs = perf.get("pairs", [])
+        if not pairs:
+            return "(no cutoff delivery pairs in this case)"
+
+        def _sort_key(p: dict[str, Any]) -> tuple[int, int, float]:
+            eligible_rank = 0 if (p.get("scope_eligible") and p.get("ad_source") == "campaign") else 1
+            sec_ok = (p.get("secondary") or {}).get("meets_limit") is True
+            lim = p.get("ad_limit") or {}
+            cap_zero = (
+                (p.get("scope_max_spend_usd") is not None and p["scope_max_spend_usd"] <= 0)
+                or (lim.get("max_spend_usd") is not None and lim["max_spend_usd"] <= 0)
+                or (lim.get("remaining_capacity") == 0)
+            )
+            pass_rank = 0 if (sec_ok and not cap_zero) else 1
+            pval = (p.get("primary") or {}).get("value")
+            spend = float(p.get("spend_usd") or 0)
+            if pval is None:
+                metric_score = 1e18
+            elif req.objective == "cost_per_outcome":
+                metric_score = float(pval)
+            elif req.objective == "max_confirmed_outcomes":
+                metric_score = -float(pval)
+            elif req.objective == "net_value":
+                metric_score = -(float(pval) / spend) if spend > 0 else -float(pval)
+            else:
+                metric_score = float(pval)
+            return (eligible_rank, pass_rank, metric_score)
+
+        lines = [
+            "ad_id | scope_id | region | eligible | spend | outcomes | primary | secondary (num/den, status, limit) | scope_cap | ad_cap | rem_cap | indiv"
+        ]
+        for p in sorted(pairs, key=_sort_key):
+            if p.get("ad_source") != "campaign":
+                continue
+            prim = p.get("primary") or {}
+            sec = p.get("secondary") or {}
+            lim = p.get("ad_limit") or {}
+            p_str = f"{prim.get('value')} {prim.get('unit')} ({prim.get('status')})"
+            if req.objective == "net_value" and prim.get("value") is not None and (p.get("spend_usd") or 0) > 0:
+                per_d = float(prim["value"]) / float(p["spend_usd"])
+                p_str += f" [{per_d:.2f}/$]"
+            s_verdict = (
+                "PASS"
+                if sec.get("meets_limit") is True
+                else ("FAIL" if sec.get("meets_limit") is False else "PENDING/UNAVAIL")
+            )
+            s_str = f"{sec.get('value')}% ({sec.get('numerator')}/{sec.get('denominator')}, {sec.get('status')}, {s_verdict})"
+            lines.append(
+                f"{p['ad_variant_id']} | {p['scope_id']} | {p.get('scope_region') or p.get('scope_country')} | "
+                f"{'YES' if p.get('scope_eligible') else 'NO'} | ${p.get('spend_usd')} | {p.get('qualifying_outcomes')} | "
+                f"{p_str} | {s_str} | {p.get('scope_max_spend_usd')} | {lim.get('max_spend_usd')} | "
+                f"{lim.get('remaining_capacity')} | {'YES' if lim.get('is_indivisible') else 'no'}"
+            )
+        return "\n".join(lines)
+
+    def _build_dossier_prompt(self, req: RequestRecord, tools: CaseTools) -> str:
+        sections: list[str] = [self._user_prompt(req)]
+        sections.append("## 1. Campaign Brief (`get_campaign_brief`)\n" + (tools.brief_text or "(none)"))
+        sections.append(
+            "## 2. Case Scopes & Effective Ad Limits (`get_case_scopes_and_limits`)\n"
+            + json.dumps(tools.scopes or {}, ensure_ascii=False, separators=(",", ":"))
+        )
+
+        # Compact performance payload: ranked summary table FIRST, then exact JSON
+        perf = dict(tools.performance or {})
+        if not self._needs_peer_context(req):
+            perf.pop("peer_benchmarks", None)
+        sections.append(
+            "## 3. Ranked Cutoff Performance Summary & Details (`query_performance_at_cutoff`)\n"
+            "### Ranked Client Candidates (sorted best-to-worst by objective; still check visual/copy sign-off & question rules!)\n"
+            + self._ranked_candidates_table(req, tools)
+            + "\n\n### Full Cutoff Performance JSON\n"
+            + json.dumps(perf, ensure_ascii=False, separators=(",", ":"))
+        )
+
+        cmps = (tools.comparisons or {}).get("comparisons", [])
+        if cmps:
+            sections.append(
+                "## 4. Completed In-Case A/B Comparisons (`query_ab_tests`)\n"
+                + json.dumps(cmps, ensure_ascii=False, separators=(",", ":"))
+            )
+        else:
+            sections.append("## 4. Completed In-Case A/B Comparisons (`query_ab_tests`)\nNone available for this case's scopes by as_of.")
+
+        all_segs = (tools.video or {}).get("segments", [])
+        in_scope_segs = [s for s in all_segs if s.get("in_case_scope")]
+        q_low = (req.question or "").lower()
+        if in_scope_segs:
+            sections.append(
+                "## 5. Video Segment Engagement (`query_video_segments`, in-case scopes)\n"
+                + json.dumps(in_scope_segs, ensure_ascii=False, separators=(",", ":"))
+            )
+        elif all_segs and any(
+            w in q_low
+            for w in ("video", "timestamp", "opening", "cut", "playback", "scene", "segment", "demo", "selector")
+        ):
+            # Include campaign-level video segments for ads relevant to this case, clearly marked in_case_scope=false
+            relevant_ads = set(tools.creative_inspections)
+            filtered = [s for s in all_segs if s.get("ad_id") in relevant_ads][:12]
+            if filtered:
+                sections.append(
+                    "## 5. Video Segment Engagement (`query_video_segments`, campaign reference — note in_case_scope=false)\n"
+                    + json.dumps(filtered, ensure_ascii=False, separators=(",", ":"))
+                )
+            else:
+                sections.append("## 5. Video Segment Engagement (`query_video_segments`)\nNone in this case's scopes.")
+        else:
+            sections.append("## 5. Video Segment Engagement (`query_video_segments`)\nNone in this case's scopes.")
+
+        if tools.creative_inspections:
+            cre_blocks = []
+            for ad_id in sorted(tools.creative_inspections):
+                cre_blocks.append(f"### Creative {ad_id}\n" + tools.creative_inspections[ad_id]["text"])
+            sections.append("## 6. Inspected Creatives & VLM Visual Details (`inspect_creative_media`)\n" + "\n\n".join(cre_blocks))
+
+        sections.append(
+            "## Final Instructions\n"
+            "Think carefully through every constraint in `request_question`, every effective `ad_limit.reason`, "
+            "every secondary metric verdict, and every visual/copy requirement. "
+            "Verify your math so `sum(allocations_json.allocation_usd) + unallocated_budget_usd == budget_usd`. "
+            "Return ONLY the single valid JSON object matching the required schema."
+        )
+        return "\n\n".join(sections)
+
     def _metric_output(
         self, performance: dict[str, Any] | None
     ) -> list[dict[str, Any]]:
@@ -657,6 +1206,51 @@ class CampaignAgent:
             )
         return result
 
+    def _merge_decision_metrics(
+        self,
+        req: RequestRecord,
+        tools: CaseTools,
+        model_metrics: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Use exact deterministic cutoff metrics as the ground truth; keep valid model projections if needed."""
+        canonical = self._metric_output(tools.performance)
+        by_pair = {
+            (item["ad_variant_id"], item["scope"]["scope_id"]): item
+            for item in canonical
+        }
+        # If canonical has an unavailable primary on a net_value case or model supplied projected counts on a pair,
+        # keep canonical historical numbers intact (independent_review checks historical pairs against SQLite).
+        for m_item in model_metrics:
+            ad_id = m_item.get("ad_variant_id")
+            scope_id = (m_item.get("scope") or {}).get("scope_id")
+            if not ad_id or not scope_id:
+                continue
+            key = (ad_id, scope_id)
+            if key not in by_pair:
+                # Only allow adding a pair if it belongs to this case's scopes and is a projected entry
+                case_scopes = {s.scope_id for s in self.store.scopes_by_case.get(req.case_id, [])}
+                if (
+                    scope_id in case_scopes
+                    and ad_id in self.store.ads_by_id
+                    and (m_item.get("primary") or {}).get("status") == "projected"
+                ):
+                    sec = dict(m_item.get("secondary") or {})
+                    sec["name"] = req.secondary_metric
+                    sec["operator"] = req.secondary_operator
+                    sec["limit"] = float(req.secondary_limit_pct)
+                    canonical.append(
+                        {
+                            "ad_variant_id": ad_id,
+                            "scope": {"scope_id": scope_id},
+                            "spend_usd": m_item.get("spend_usd"),
+                            "qualifying_outcomes": m_item.get("qualifying_outcomes"),
+                            "primary": m_item["primary"],
+                            "secondary": sec,
+                        }
+                    )
+                    by_pair[key] = canonical[-1]
+        return canonical
+
     def _auto_evidence_refs(
         self,
         req: RequestRecord,
@@ -666,7 +1260,7 @@ class CampaignAgent:
     ) -> list[dict[str, str]]:
         detail_by_id: dict[str, str] = {}
         for item in model_refs:
-            source_id = str(item.get("source_id") or "")
+            source_id = str(item.get("source_id") or "").strip()
             detail = str(item.get("detail") or "").strip()
             if source_id and detail and source_id in retrieved:
                 detail_by_id.setdefault(source_id, detail)
@@ -704,13 +1298,29 @@ class CampaignAgent:
                     detail_by_id.setdefault(
                         limit_id, f"Effective ad-specific cap for {ad_id} in {scope_id}."
                     )
-            for pair in tools.performance.get("peer_benchmarks", []):
-                for key in ("delivery_ids", "outcome_report_ids", "secondary_report_ids"):
+            for pair in tools.performance.get("referenced_deliveries", []):
+                did = pair.get("delivery_id")
+                if did and did in retrieved:
+                    detail_by_id.setdefault(
+                        did,
+                        f"Referenced delivery {did} ({pair['ad_variant_id']} in {pair['scope_id']}) checked against qualifying outcome and eligibility.",
+                    )
+                for key in ("all_outcome_report_ids", "all_secondary_report_ids"):
                     for source_id in pair.get("source_ids", {}).get(key, []):
-                        detail_by_id.setdefault(
-                            source_id,
-                            f"Peer benchmark evidence for {pair['ad_variant_id']} in {pair['scope_id']}.",
-                        )
+                        if source_id in retrieved:
+                            detail_by_id.setdefault(
+                                source_id,
+                                f"Cutoff report for referenced delivery {did}.",
+                            )
+            if self._needs_peer_context(req):
+                for pair in tools.performance.get("peer_benchmarks", []):
+                    for key in ("delivery_ids", "outcome_report_ids", "secondary_report_ids"):
+                        for source_id in pair.get("source_ids", {}).get(key, []):
+                            if source_id in retrieved:
+                                detail_by_id.setdefault(
+                                    source_id,
+                                    f"Peer benchmark evidence for {pair['ad_variant_id']} in {pair['scope_id']}.",
+                                )
 
         if tools.comparisons:
             for comparison in tools.comparisons.get("comparisons", []):
@@ -735,66 +1345,55 @@ class CampaignAgent:
 
         if tools.video:
             for segment in tools.video.get("segments", []):
+                if not segment.get("in_case_scope"):
+                    continue
                 sid = segment["segment_report_id"]
-                detail_by_id.setdefault(
-                    sid,
-                    f"Video engagement for {segment['ad_id']} from "
-                    f"{segment['timestamp_range']} of the original video: "
-                    f"{segment['playbacks_at_end']}/{segment['playbacks_at_start']} "
-                    f"retained; CTA clicks={segment['cta_clicks']}.",
-                )
+                if sid in retrieved:
+                    detail_by_id.setdefault(
+                        sid,
+                        f"Video engagement for {segment['ad_id']} from "
+                        f"{segment['timestamp_range']} of the original video: "
+                        f"{segment['playbacks_at_end']}/{segment['playbacks_at_start']} "
+                        f"retained; CTA clicks={segment['cta_clicks']}.",
+                    )
+
         for ad_id, inspection in tools.creative_inspections.items():
-            detail_by_id.setdefault(
-                ad_id,
-                f"Ad copy, CTA, and the local creative asset for {ad_id} were inspected.",
-            )
+            if ad_id in retrieved:
+                detail_by_id.setdefault(
+                    ad_id,
+                    f"Ad copy, CTA, and local creative visual inspection for {ad_id}.",
+                )
             for frame in inspection.get("frames", []):
                 segment_id = frame.get("segment_report_id")
-                if segment_id:
+                if segment_id and segment_id in retrieved:
                     detail_by_id.setdefault(
                         segment_id,
                         f"Local video frame inspected at {frame.get('reference')} "
                         f"from the original creative for {ad_id}.",
                     )
-        for source_id in tools_dispatch_refs(tools, retrieved):
-            detail_by_id.setdefault(source_id, "Retrieved source record used in this case.")
 
         return [
             {"source_id": sid, "detail": detail_by_id[sid]}
             for sid in sorted(detail_by_id)
+            if sid in retrieved
         ]
 
     def _canonical_comparisons(
-        self, requested: list[dict[str, Any]], available: dict[str, Any] | None
+        self,
+        requested: list[dict[str, Any]],
+        available: dict[str, Any] | None,
+        unallocated: float,
     ) -> list[dict[str, Any]]:
-        if not available:
-            return [
-                item
-                for item in requested
-                if item.get("status") == "proposed"
-                and item.get("comparison_id") is None
-            ]
         by_id = {
             item["comparison_id"]: item
-            for item in available.get("comparisons", [])
+            for item in (available or {}).get("comparisons", [])
         }
-        result = []
-        seen = set()
-        for item in requested:
-            if item.get("status") != "analyzed":
-                if item.get("status") == "proposed" and item.get("comparison_id") is None:
-                    result.append(item)
-                continue
-            cid = item.get("comparison_id")
-            source = by_id.get(cid)
-            if not source or cid in seen or len(source.get("arms", [])) < 2:
-                continue
-            seen.add(cid)
-            arms = source["arms"]
-            changed = sorted({arm["changed_element"] for arm in arms if arm.get("changed_element")})
-            held = sorted({arm["held_fixed"] for arm in arms if arm.get("held_fixed")})
+        result: list[dict[str, Any]] = []
+        seen_analyzed: set[str] = set()
+
+        def _deterministic_summary(source: dict[str, Any]) -> str:
             summaries = []
-            for arm in arms:
+            for arm in source["arms"]:
                 metric = arm.get("pooled_metrics", {})
                 primary = metric.get("primary", {})
                 secondary = metric.get("secondary", {})
@@ -817,17 +1416,113 @@ class CampaignAgent:
                     f"primary {ptext}; secondary {sval}%{sec_count} "
                     f"({secondary.get('status')}, {verdict})"
                 )
-            result.append(
+            return "; ".join(summaries)
+
+        for item in requested:
+            status = item.get("status")
+            if status == "analyzed":
+                cid = item.get("comparison_id")
+                source = by_id.get(cid)
+                if not source or cid in seen_analyzed or len(source.get("arms", [])) < 2:
+                    continue
+                seen_analyzed.add(cid)
+                arms = source["arms"]
+                valid_arm_ids = [arm["arm_id"] for arm in arms]
+                varied = [str(v).strip() for v in (item.get("varied") or []) if str(v).strip()]
+                if not varied:
+                    varied = sorted({arm["changed_element"] for arm in arms if arm.get("changed_element")})
+                held = [str(v).strip() for v in (item.get("held_fixed") or []) if str(v).strip()]
+                if not held:
+                    held = sorted({arm["held_fixed"] for arm in arms if arm.get("held_fixed")})
+                finding = str(item.get("finding") or "").strip() or _deterministic_summary(source)
+                result.append(
+                    {
+                        "status": "analyzed",
+                        "comparison_id": cid,
+                        "arms": valid_arm_ids,
+                        "varied": varied,
+                        "held_fixed": held,
+                        "finding": finding,
+                    }
+                )
+            elif status == "proposed":
+                arms = [str(a).strip() for a in (item.get("arms") or []) if str(a).strip()]
+                decision_rule = str(item.get("decision_rule") or "").strip()
+                if len(arms) < 2 or not decision_rule:
+                    continue
+                varied = [str(v).strip() for v in (item.get("varied") or []) if str(v).strip()]
+                held = [str(v).strip() for v in (item.get("held_fixed") or []) if str(v).strip()]
+                entry: dict[str, Any] = {
+                    "status": "proposed",
+                    "comparison_id": None,
+                    "arms": arms,
+                    "varied": varied,
+                    "held_fixed": held,
+                    "decision_rule": decision_rule,
+                }
+                estimate = _decimal(item.get("estimated_cost_usd"))
+                if estimate is not None:
+                    entry["estimated_cost_usd"] = _money(estimate)
+                    entry["available_for_test_usd"] = unallocated
+                    entry["fits_budget"] = estimate <= Decimal(str(unallocated))
+                if item.get("fits_deadline") is not None:
+                    entry["fits_deadline"] = bool(item["fits_deadline"])
+                result.append(entry)
+
+        # Ensure any completed in-case comparison with >=2 arms is never accidentally omitted
+        for cid, source in sorted(by_id.items()):
+            if cid in seen_analyzed or len(source.get("arms", [])) < 2:
+                continue
+            arms = source["arms"]
+            result.insert(
+                0,
                 {
                     "status": "analyzed",
                     "comparison_id": cid,
                     "arms": [arm["arm_id"] for arm in arms],
-                    "varied": changed,
-                    "held_fixed": held,
-                    "finding": "; ".join(summaries),
-                }
+                    "varied": sorted({arm["changed_element"] for arm in arms if arm.get("changed_element")}),
+                    "held_fixed": sorted({arm["held_fixed"] for arm in arms if arm.get("held_fixed")}),
+                    "finding": _deterministic_summary(source),
+                },
             )
         return result
+
+    def _clean_creative_recs(
+        self,
+        raw_recs: list[dict[str, Any]],
+        retrieved: set[str],
+    ) -> list[dict[str, Any]]:
+        cleaned: list[dict[str, Any]] = []
+        for item in raw_recs:
+            element = str(item.get("element") or "").strip()
+            proposed = str(item.get("proposed_change") or "").strip()
+            if not element or not proposed:
+                continue
+            ad_id = item.get("ad_variant_id")
+            if ad_id is not None:
+                ad_id = str(ad_id).strip() or None
+            if ad_id is not None and ad_id not in self.store.ads_by_id:
+                ad_id = None
+            if ad_id is not None and ad_id not in retrieved:
+                ad_id = None
+            entry: dict[str, Any] = {
+                "ad_variant_id": ad_id,
+                "element": element,
+                "proposed_change": proposed,
+            }
+            ref = item.get("reference")
+            if ref is not None and str(ref).strip():
+                entry["reference"] = str(ref).strip()
+            reason = item.get("reason")
+            if reason is not None and str(reason).strip():
+                entry["reason"] = str(reason).strip()
+            source_id = item.get("source_id")
+            if source_id is not None:
+                sid = str(source_id).strip()
+                if sid and sid in retrieved:
+                    entry["source_id"] = sid
+            cleaned.append(entry)
+        return cleaned
 
     def _finalize_plan(
         self,
@@ -865,76 +1560,102 @@ class CampaignAgent:
         comparisons = self._canonical_comparisons(
             [item.model_dump(exclude_none=False) for item in model_plan.comparisons_json],
             tools.comparisons,
+            unallocated,
         )
-        for comparison in comparisons:
-            if comparison.get("status") != "proposed":
-                continue
-            comparison["available_for_test_usd"] = unallocated
-            estimate = _decimal(comparison.get("estimated_cost_usd"))
-            if estimate is not None:
-                comparison["fits_budget"] = estimate <= Decimal(str(unallocated))
+        creative_recs = self._clean_creative_recs(
+            [item.model_dump(exclude_none=False) for item in model_plan.creative_recommendations_json],
+            retrieved,
+        )
+        decision_metrics = self._merge_decision_metrics(
+            req,
+            tools,
+            [item.model_dump(exclude_none=False) for item in model_plan.decision_metrics_json],
+        )
+        evidence_refs = self._auto_evidence_refs(
+            req,
+            tools,
+            [item.model_dump(exclude_none=False) for item in model_plan.evidence_refs_json],
+            retrieved,
+        )
         plan = {
             "allocations_json": allocations,
             "unallocated_budget_usd": unallocated,
-            "decision_metrics_json": self._metric_output(tools.performance),
-            "creative_recommendations_json": [
-                item.model_dump(exclude_none=False)
-                for item in model_plan.creative_recommendations_json
-            ],
+            "decision_metrics_json": decision_metrics,
+            "creative_recommendations_json": creative_recs,
             "comparisons_json": comparisons,
-            "evidence_refs_json": self._auto_evidence_refs(
-                req,
-                tools,
-                [item.model_dump(exclude_none=False) for item in model_plan.evidence_refs_json],
-                retrieved,
-            ),
-            "rationale": model_plan.rationale,
+            "evidence_refs_json": evidence_refs,
+            "rationale": model_plan.rationale.strip(),
         }
-        validated = AgentPlanOutput.model_validate(plan)
-        return validated.model_dump(mode="json", exclude_none=False), validation
+        # Validate schema integrity, while preserving clean sparse dicts without extra null fields
+        AgentPlanOutput.model_validate(plan)
+        return plan, validation
 
-    def run_case(self, req: RequestRecord) -> tuple[dict[str, Any], dict[str, Any]]:
-        tools = CaseTools(self.store, req)
-        messages: list[dict[str, Any]] = [
-            {"role": "user", "content": self._user_prompt(req)}
-        ]
-        trace_tool_calls: list[dict[str, Any]] = []
-        retrieved: set[str] = {req.case_id}
-        usage: dict[str, Any] = {
-            "calls": 0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-        }
-        used_tools: set[str] = set()
+    def _run_case_dossier(
+        self,
+        req: RequestRecord,
+        tools: CaseTools,
+        trace_tool_calls: list[dict[str, Any]],
+        retrieved: set[str],
+        usage: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        assert isinstance(self.client, CodexExecClient)
+
+        # 1. Execute all required case retrieval tools and log them to the trace
+        for name, args in [
+            ("get_campaign_brief", {"campaign_id": req.campaign_id}),
+            ("get_case_scopes_and_limits", {}),
+            ("query_performance_at_cutoff", {}),
+            ("query_ab_tests", {}),
+            ("query_video_segments", {}),
+        ]:
+            result = tools.dispatch(name, args)
+            retrieved.update(result.source_ids)
+            trace_tool_calls.append(
+                {
+                    "name": name,
+                    "args": args,
+                    "source_ids": result.source_ids,
+                    **result.trace_extra,
+                }
+            )
+
+        # 2. Inspect creative copy + VLM visual analysis for all relevant ads in this case
+        for ad_id in self._collect_relevant_ad_ids(req, tools):
+            result = tools.dispatch("inspect_creative_media", {"ad_id": ad_id})
+            retrieved.update(result.source_ids)
+            trace_tool_calls.append(
+                {
+                    "name": "inspect_creative_media",
+                    "args": {"ad_id": ad_id},
+                    "source_ids": result.source_ids,
+                    **result.trace_extra,
+                }
+            )
+
+        # 3. Call Codex LLM with structured JSON output + up to MAX_REPAIR_ATTEMPTS self-repairs
+        dossier = self._build_dossier_prompt(req, tools)
+        current_prompt = dossier
         output_plan: dict[str, Any] | None = None
         validation: dict[str, Any] = {"passed": False, "errors": []}
 
         for attempt in range(MAX_REPAIR_ATTEMPTS + 1):
-            final_text = self._call_until_final(
-                req, tools, messages, trace_tool_calls, retrieved, usage
+            final_text, call_usage = self.client.generate_plan_json(
+                system=self.system_prompt,
+                user_prompt=current_prompt,
             )
-            used_tools.update(
-                call["name"]
-                for call in trace_tool_calls
-                if call.get("name") in TOOL_NAMES
-            )
-            if self._ensure_required_retrieval(
-                tools, messages, trace_tool_calls, retrieved, used_tools
-            ):
-                final_text = self._call_until_final(
-                    req, tools, messages, trace_tool_calls, retrieved, usage
-                )
-                used_tools.update(
-                    call["name"]
-                    for call in trace_tool_calls
-                    if call.get("name") in TOOL_NAMES
-                )
+            usage["model"] = self.client.model
+            usage["calls"] += 1
+            usage["input_tokens"] += call_usage["input_tokens"]
+            usage["cached_input_tokens"] = usage.get("cached_input_tokens", 0) + call_usage["cached_input_tokens"]
+            usage["output_tokens"] += call_usage["output_tokens"]
+
             try:
                 raw_plan = _parse_json_object(final_text)
                 output_plan, validation = self._finalize_plan(
                     req, tools, raw_plan, retrieved
                 )
             except Exception as exc:
+                output_plan = None
                 validation = {
                     "passed": False,
                     "errors": [f"invalid final plan: {type(exc).__name__}: {exc}"],
@@ -973,25 +1694,126 @@ class CampaignAgent:
                     },
                     "source_ids": sorted(validation_sources),
                     "validation": validation,
-                    "orchestrated": True,
                 }
             )
             if validation.get("passed") and output_plan:
                 break
             if attempt < MAX_REPAIR_ATTEMPTS:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "The allocation verifier rejected the draft. "
-                        "Correct the plan using these issues, preserve only supported "
-                        "evidence, call validate_allocation, and return a complete JSON "
-                        "object:\n"
-                        + _json_text(validation.get("errors", [])),
-                    }
+                current_prompt = (
+                    dossier
+                    + "\n\n## Repair Required\n"
+                    + "Your previous draft failed deterministic validation with these errors:\n"
+                    + _json_text(validation.get("errors", []))
+                    + "\nFix every error strictly using only eligible scopes, client ads, effective caps, and total budget. Return ONLY the corrected JSON object."
                 )
 
+        return output_plan, validation
+
+    def run_case(self, req: RequestRecord) -> tuple[dict[str, Any], dict[str, Any]]:
+        use_dossier = getattr(self.client, "mode", "tool_loop") == "dossier"
+        tools = CaseTools(self.store, req, include_images=not use_dossier)
+        trace_tool_calls: list[dict[str, Any]] = []
+        retrieved: set[str] = {req.case_id}
+        usage: dict[str, Any] = {
+            "calls": 0,
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+        }
+        output_plan: dict[str, Any] | None = None
+        validation: dict[str, Any] = {"passed": False, "errors": []}
+
+        if use_dossier:
+            output_plan, validation = self._run_case_dossier(
+                req, tools, trace_tool_calls, retrieved, usage
+            )
+        else:
+            messages: list[dict[str, Any]] = [
+                {"role": "user", "content": self._user_prompt(req)}
+            ]
+            used_tools: set[str] = set()
+            for attempt in range(MAX_REPAIR_ATTEMPTS + 1):
+                final_text = self._call_until_final(
+                    req, tools, messages, trace_tool_calls, retrieved, usage
+                )
+                used_tools.update(
+                    call["name"]
+                    for call in trace_tool_calls
+                    if call.get("name") in TOOL_NAMES
+                )
+                if self._ensure_required_retrieval(
+                    tools, messages, trace_tool_calls, retrieved, used_tools
+                ):
+                    final_text = self._call_until_final(
+                        req, tools, messages, trace_tool_calls, retrieved, usage
+                    )
+                    used_tools.update(
+                        call["name"]
+                        for call in trace_tool_calls
+                        if call.get("name") in TOOL_NAMES
+                    )
+                try:
+                    raw_plan = _parse_json_object(final_text)
+                    output_plan, validation = self._finalize_plan(
+                        req, tools, raw_plan, retrieved
+                    )
+                except Exception as exc:
+                    validation = {
+                        "passed": False,
+                        "errors": [f"invalid final plan: {type(exc).__name__}: {exc}"],
+                    }
+
+                validation_sources = {req.case_id}
+                if output_plan:
+                    for allocation in output_plan["allocations_json"]:
+                        validation_sources.add(allocation["ad_variant_id"])
+                        validation_sources.add(allocation["scope"]["scope_id"])
+                        rule = get_effective_ad_limit(
+                            self.store,
+                            allocation["scope"]["scope_id"],
+                            allocation["ad_variant_id"],
+                            req.as_of,
+                        )
+                        if rule:
+                            validation_sources.add(rule.limit_id)
+                retrieved.update(validation_sources)
+                trace_tool_calls.append(
+                    {
+                        "name": "validate_allocation",
+                        "args": {
+                            "allocations": (
+                                [
+                                    {
+                                        "ad_variant_id": item["ad_variant_id"],
+                                        "scope_id": item["scope"]["scope_id"],
+                                        "allocation_usd": item["allocation_usd"],
+                                    }
+                                    for item in output_plan["allocations_json"]
+                                ]
+                                if output_plan
+                                else []
+                            )
+                        },
+                        "source_ids": sorted(validation_sources),
+                        "validation": validation,
+                        "orchestrated": True,
+                    }
+                )
+                if validation.get("passed") and output_plan:
+                    break
+                if attempt < MAX_REPAIR_ATTEMPTS:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "The allocation verifier rejected the draft. "
+                            "Correct the plan using these issues, preserve only supported "
+                            "evidence, call validate_allocation, and return a complete JSON "
+                            "object:\n"
+                            + _json_text(validation.get("errors", [])),
+                        }
+                    )
+
         if not output_plan or not validation.get("passed"):
-            # Safe fail-closed result. It does not invent a placement or model usage.
             output_plan = {
                 "allocations_json": [],
                 "unallocated_budget_usd": _money(req.budget_usd),
@@ -1027,15 +1849,17 @@ class CampaignAgent:
             "rationale": output_plan["rationale"],
         }
         response_model = str(usage.get("model") or self.client.model)
-        if self.usage.cases and self.usage.model != response_model:
-            raise RuntimeError(
-                f"model route changed from {self.usage.model} to {response_model} during a run"
-            )
-        self.usage.model = response_model
-        self.usage.calls += usage["calls"]
-        self.usage.input_tokens += usage["input_tokens"]
-        self.usage.output_tokens += usage["output_tokens"]
-        self.usage.cases += 1
+        with self._usage_lock:
+            if self.usage.cases and self.usage.model != response_model:
+                raise RuntimeError(
+                    f"model route changed from {self.usage.model} to {response_model} during a run"
+                )
+            self.usage.model = response_model
+            self.usage.calls += usage["calls"]
+            self.usage.input_tokens += usage["input_tokens"]
+            self.usage.cached_input_tokens += usage.get("cached_input_tokens", 0)
+            self.usage.output_tokens += usage["output_tokens"]
+            self.usage.cases += 1
 
         trace = {
             "trace_version": 1,
@@ -1046,7 +1870,12 @@ class CampaignAgent:
                 "name": response_model,
                 "prompt_hash": self.prompt_hash,
                 "temperature": 0,
-                "usage": usage,
+                "usage": {
+                    "calls": usage["calls"],
+                    "input_tokens": usage["input_tokens"],
+                    "cached_input_tokens": usage.get("cached_input_tokens", 0),
+                    "output_tokens": usage["output_tokens"],
+                },
             },
             "tool_calls": trace_tool_calls,
             "retrieved_source_ids": sorted(retrieved),
@@ -1098,6 +1927,7 @@ def tools_dispatch_refs(tools: CaseTools, retrieved: set[str]) -> list[str]:
         for pair in [
             *tools.performance.get("pairs", []),
             *tools.performance.get("peer_benchmarks", []),
+            *tools.performance.get("referenced_deliveries", []),
         ]:
             known.add(str(pair.get("ad_variant_id") or ""))
             known.add(str(pair.get("scope_id") or ""))
